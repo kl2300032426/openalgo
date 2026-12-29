@@ -1412,17 +1412,49 @@ class SweepFVGAnalyzerBot:
             if self.open_trade is None or trade.status != "OPEN":
                 return
 
-        # Did the stop or an earlier exit already fill?
-        for attr, reason in (("stop_order_id", "PREMIUM_STOP"), ("exit_order_id", trade.exit_reason)):
-            order_id = getattr(trade, attr)
-            if not order_id:
-                continue
-            status, avg = self._order(order_id)
-            if status == "complete" and self._position_qty(trade) == 0:
-                self._finish(avg, reason or "EXIT")
+        # Check existing stop order (including triggered-but-unfilled limit SL: status == "open")
+        if trade.stop_order_id:
+            status, avg = self._order(trade.stop_order_id)
+            if status == "complete":
+                pos_qty = self._position_qty(trade)
+                if pos_qty is None:
+                    return
+                if pos_qty == 0:
+                    self._finish(avg, "PREMIUM_STOP")
+                    return
+                # Partial fill: keep managing remaining open quantity
+                trade.stop_order_id = None
+            elif status == "open":
+                # SL order triggered (e.g. option gapped below its limit price) and is sitting unfilled.
+                # Commit to exit: cancel stop, confirm cancellation, recheck position, then exit at market.
+                print(
+                    f"[ALERT] Resting stop {trade.stop_order_id} for {trade.option_symbol} "
+                    "is TRIGGERED but UNFILLED (status=open); cancelling to exit at market."
+                )
+                trade.exit_reason = trade.exit_reason or "STOP_TRIGGERED_UNFILLED"
+            elif status in DONE_DEAD:
+                trade.stop_order_id = None
+
+        # Check earlier market exit order — never send a second sell while one is still active or unknown
+        if trade.exit_order_id:
+            status, avg = self._order(trade.exit_order_id)
+            if status == "complete":
+                pos_qty = self._position_qty(trade)
+                if pos_qty is None:
+                    return
+                if pos_qty == 0:
+                    self._finish(avg, trade.exit_reason or "EXIT")
+                    return
+                trade.exit_order_id = None
+            elif status in DONE_DEAD:
+                trade.exit_order_id = None
+            else:
+                # Status is RESTING ("open"/"trigger pending") or unknown (""): wait instead of double-selling
+                print(
+                    f"[WAIT] Exit order {trade.exit_order_id} for {trade.option_symbol} "
+                    f"not finished (status={status or 'unknown'}); not placing a second sell."
+                )
                 return
-            if status in DONE_DEAD or status == "complete":
-                setattr(trade, attr, None)
 
         qty = self._position_qty(trade)
         if qty is None:
@@ -1444,20 +1476,57 @@ class SweepFVGAnalyzerBot:
             if not trade.exit_reason:
                 return
 
-        # Exit: cancel every resting sell first, so the position cannot be sold twice.
+        # Exit: cancel the stop and every resting sell FIRST, confirm cancellation,
+        # recheck the position, and only then exit at market. Never leave two sells active.
         if not self._require_analyzer_mode():
             return
         resting = self._resting_sells(trade)
         if resting is None:
             return
-        for order_id in resting:
+        to_cancel = list(dict.fromkeys(resting + ([trade.stop_order_id] if trade.stop_order_id else [])))
+        for order_id in to_cancel:
             self._call("cancelorder", order_id=order_id, strategy=self.strategy_name)
-        if resting and self._resting_sells(trade) != []:
-            return
-        trade.stop_order_id = None
+
+        # Confirm the tracked stop order itself is cancelled/rejected (or filled during cancel race)
+        if trade.stop_order_id:
+            stop_status, stop_avg = self._order(trade.stop_order_id)
+            if stop_status == "complete":
+                pos_qty = self._position_qty(trade)
+                if pos_qty is None:
+                    return
+                if pos_qty == 0:
+                    self._finish(stop_avg, "PREMIUM_STOP")
+                    return
+                trade.stop_order_id = None
+            elif stop_status in DONE_DEAD:
+                trade.stop_order_id = None
+            else:
+                print(
+                    f"[WAIT] Stop {trade.stop_order_id} cancellation not confirmed "
+                    f"(status={stop_status or 'unknown'}); refusing to place market sell."
+                )
+                return
+
+        # Confirm orderbook also shows ZERO resting sell orders for this contract
+        if to_cancel:
+            remaining_resting = self._resting_sells(trade)
+            if remaining_resting is None or remaining_resting != []:
+                print(
+                    f"[WAIT] Resting sell order(s) still active/unknown for {trade.option_symbol}: "
+                    f"{remaining_resting}; refusing to place market sell."
+                )
+                return
+
         qty = self._position_qty(trade)
-        if not qty or qty < 0:
-            return  # settled on the next pass
+        if qty is None:
+            return
+        if qty <= 0:
+            self._finish(
+                self._ltp(trade.option_symbol, trade.option_exchange) or 0.0,
+                trade.exit_reason or "CLOSED_OUTSIDE_BOT",
+            )
+            return  # already flat — never oversell
+        trade.quantity = qty
         resp = self._call(
             "placeorder",
             strategy=self.strategy_name,

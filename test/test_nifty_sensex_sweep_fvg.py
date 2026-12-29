@@ -848,3 +848,140 @@ def test_backtest_intraday_stop_gap_pct_and_one_trade_per_day():
     assert s10["gap_exits"] == 1
     assert t10[0].net_pnl_inr < t0[0].net_pnl_inr
     assert t10[0].gap_past_stop_inr > t0[0].gap_past_stop_inr
+
+
+def _active_sells(broker):
+    return [
+        o for o in broker.orders
+        if o["action"] == "SELL" and o["order_status"] in ("open", "trigger pending")
+    ]
+
+
+def test_triggered_unfilled_stop_cancels_confirms_rechecks_and_exits_at_market(env):
+    broker, open_bot = env
+    bot = open_bot()
+    stop = _resting(broker)[0]
+    # Simulate OpenAlgo sandbox: SL triggered, option gapped below limit -> status becomes "open",
+    # unfilled, while index is still above index_stop (110.0 > 100.0).
+    stop["order_status"] = "open"
+    broker.fill_price = 35.0  # gap fill worse than 40.0 trigger and 38.0 limit
+
+    bot.run_once(_at(10, 2))
+    # Stop must be cancelled BEFORE market sell is placed; never two sells active at once.
+    assert stop["order_status"] == "cancelled"
+    assert len(_active_sells(broker)) == 0
+    market_sells = [o for o in broker.orders if o["action"] == "SELL" and o["price_type"] == "MARKET"]
+    assert len(market_sells) == 1
+    assert market_sells[0]["quantity"] == 65
+    assert broker.qty == 0
+    assert bot.open_trade is not None  # stays tracked until fill is confirmed
+
+    # Next pass confirms market exit fill and closes trade
+    bot.run_once(_at(10, 3))
+    assert bot.open_trade is None
+    assert broker.qty == 0
+    assert not _active_sells(broker)
+    assert bot.realized_loss_today > (50.0 - 35.0) * 65
+
+
+def test_triggered_unfilled_stop_waits_if_cancel_not_confirmed(env):
+    broker, open_bot = env
+    bot = open_bot()
+    stop = _resting(broker)[0]
+    stop["order_status"] = "open"
+    orig_cancel = broker.cancelorder
+
+    # Cancel temporarily fails (leaves order "open") -> MUST NOT send a second sell order
+    broker.cancelorder = lambda order_id, strategy: {"status": "error", "message": "busy"}
+    bot.run_once(_at(10, 2))
+    assert len(_active_sells(broker)) == 1
+    assert [o for o in broker.orders if o["action"] == "SELL" and o["price_type"] == "MARKET"] == []
+
+    # Cancel now succeeds -> cancels, confirms, rechecks position, exits at market
+    broker.cancelorder = orig_cancel
+    bot.run_once(_at(10, 3))
+    assert stop["order_status"] == "cancelled"
+    assert len(_active_sells(broker)) == 0
+    assert broker.qty == 0
+    bot.run_once(_at(10, 4))
+    assert bot.open_trade is None
+
+
+def test_triggered_unfilled_stop_cancel_race_already_filled(env):
+    broker, open_bot = env
+    bot = open_bot()
+    stop = _resting(broker)[0]
+    stop["order_status"] = "open"
+
+    # Simulate cancel race: stop fills completely right as cancelorder arrives
+    def fill_on_cancel(order_id, strategy):
+        stop["order_status"] = "complete"
+        stop["average_price"] = 39.0
+        broker.qty = 0
+        return {"status": "error", "message": "already executed"}
+
+    broker.cancelorder = fill_on_cancel
+    bot.run_once(_at(10, 2))
+    assert bot.open_trade is None
+    assert broker.qty == 0
+    # Must NOT place a market sell after stop already filled
+    assert [o for o in broker.orders if o["action"] == "SELL" and o["price_type"] == "MARKET"] == []
+
+
+def test_triggered_unfilled_stop_partial_fill_exits_only_remaining_qty(env):
+    broker, open_bot = env
+    bot = open_bot()
+    stop = _resting(broker)[0]
+    stop["order_status"] = "open"
+
+    # Simulate partial fill of 30 qty before stop cancels, leaving 35 open
+    def partial_fill_then_cancel(order_id, strategy):
+        stop["order_status"] = "cancelled"
+        broker.qty = 35
+        return {"status": "success"}
+
+    broker.cancelorder = partial_fill_then_cancel
+    bot.run_once(_at(10, 2))
+    market_sells = [o for o in broker.orders if o["action"] == "SELL" and o["price_type"] == "MARKET"]
+    assert len(market_sells) == 1
+    assert market_sells[0]["quantity"] == 35
+    assert broker.qty == 0
+    assert len(_active_sells(broker)) == 0
+    bot.run_once(_at(10, 3))
+    assert bot.open_trade is None
+
+
+def test_pending_market_exit_never_places_second_sell(env):
+    broker, open_bot = env
+    bot = open_bot()
+    stop = _resting(broker)[0]
+    stop["order_status"] = "open"
+
+    # Make the market exit stay "open" temporarily instead of completing immediately
+    orig_place = broker.placeorder
+
+    def open_market_exit(**kw):
+        resp = orig_place(**kw)
+        if kw["action"] == "SELL" and kw["price_type"] == "MARKET":
+            order = broker.orders[-1]
+            order["order_status"] = "open"
+            broker.qty = 65
+        return resp
+
+    broker.placeorder = open_market_exit
+    bot.run_once(_at(10, 2))
+    assert len(_active_sells(broker)) == 1  # only the working market exit
+
+    # Next pass while market exit is still open -> must NOT send a second sell
+    bot.run_once(_at(10, 3))
+    market_sells = [o for o in broker.orders if o["action"] == "SELL" and o["price_type"] == "MARKET"]
+    assert len(market_sells) == 1
+    assert len(_active_sells(broker)) == 1
+
+    # Market exit fills -> closes cleanly
+    market_sells[0]["order_status"] = "complete"
+    market_sells[0]["average_price"] = 36.0
+    broker.qty = 0
+    bot.run_once(_at(10, 4))
+    assert bot.open_trade is None
+    assert not _active_sells(broker)
