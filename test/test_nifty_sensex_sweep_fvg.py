@@ -241,8 +241,12 @@ def test_format_expiry_and_strike():
 
 def test_indian_charges_positive_and_reasonable():
     chg = bt.indian_option_roundtrip_charges(buy_val=6500.0, sell_val=6500.0, exchange="NFO")
-    # Brokerage 40 + GST ~7.2 + STT 6.5 + exch/sebi/stamp ~5 = ~59
-    assert 50.0 < chg < 75.0
+    # Brokerage 40 + GST ~7.2 + STT 9.75 (0.15% eff. 1 Apr 2026) + exch/sebi/stamp ~4.77 = ~62.57
+    assert strat.STT_SELL_RATE == pytest.approx(0.0015)
+    assert 55.0 < chg < 75.0
+    # Increasing sell_val by 1000 adds 0.15% STT (1.50) + exch/sebi/GST
+    chg_more_sell = bt.indian_option_roundtrip_charges(buy_val=6500.0, sell_val=7500.0, exchange="NFO")
+    assert (chg_more_sell - chg) > 1.50
 
 
 def test_direct_major_sweep_fixed_2r_signal():
