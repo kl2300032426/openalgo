@@ -172,6 +172,10 @@ def simulate_backtest(
     last_entry_time: time = parse_hhmm(DEFAULT_LAST_ENTRY_TIME),
     exit_time: time = parse_hhmm(DEFAULT_EXIT_TIME),
     force_one_lot: bool = False,
+    entry_mode: str = "fvg_retest",
+    sweep_scope: str = "all",
+    target_mode: str = "all",
+    fixed_rr_target: float | None = None,
 ) -> list[TradeResult]:
     """
     Chronologically simulate the strategy across all dates in `market_dfs`,
@@ -207,6 +211,10 @@ def simulate_backtest(
                     min_rr=min_rr,
                     max_wait_bars=max_wait_bars,
                     last_entry_time=last_entry_time,
+                    entry_mode=entry_mode,
+                    sweep_scope=sweep_scope,
+                    target_mode=target_mode,
+                    fixed_rr_target=fixed_rr_target,
                 )
             )
 
@@ -410,6 +418,10 @@ def main() -> None:
     parser.add_argument("--slippage-pct", type=float, default=0.5, help="Per-side option slippage in percent")
     parser.add_argument("--min-rr", type=float, default=DEFAULT_MIN_RR)
     parser.add_argument("--max-wait-bars", type=int, default=DEFAULT_MAX_WAIT_BARS)
+    parser.add_argument("--entry-mode", choices=["fvg_retest", "direct_sweep"], default="fvg_retest")
+    parser.add_argument("--sweep-scope", choices=["all", "major"], default="all")
+    parser.add_argument("--target-mode", choices=["all", "major"], default="all")
+    parser.add_argument("--fixed-rr-target", type=float, default=None)
     parser.add_argument("--force-one-lot", action="store_true", help="Test 1 lot per trade regardless of budget")
     args = parser.parse_args()
 
@@ -439,6 +451,10 @@ def main() -> None:
         min_rr=args.min_rr,
         max_wait_bars=args.max_wait_bars,
         force_one_lot=args.force_one_lot,
+        entry_mode=args.entry_mode,
+        sweep_scope=args.sweep_scope,
+        target_mode=args.target_mode,
+        fixed_rr_target=args.fixed_rr_target,
     )
 
     # Split trades strictly by date (OOS unseen — no tuning performed on OOS)

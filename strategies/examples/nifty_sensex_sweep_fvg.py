@@ -46,6 +46,10 @@ Environment Variables (OpenAlgo /python host):
     MIN_RR             : default "2.0"
     MAX_TRADES_PER_DAY : default "2"
     MAX_WAIT_BARS      : max 5m bars from sweep to retest, default "12"
+    ENTRY_MODE         : "fvg_retest" (default) or "direct_sweep"
+    SWEEP_SCOPE        : "all" (default) or "major" (PDH/PDL/ORH/ORL only)
+    TARGET_MODE        : "all" (default) or "major" (PDH/PDL/ORH/ORL only)
+    FIXED_RR_TARGET    : optional float (e.g. "2.0") to use fixed R target
     POLL_SECONDS       : default "15"
     PRODUCT            : default "MIS"
     EXIT_TIME          : default "14:45" (HH:MM IST)
@@ -331,25 +335,55 @@ def find_confirmed_swings(
     return levels
 
 
+MAJOR_SOURCES = frozenset({"PDH", "PDL", "ORH", "ORL"})
+
+
 def _pick_opposite_target(
     levels: list[LiquidityLevel],
     direction: str,
     entry_price: float,
+    stop_price: float,
     bar_time: pd.Timestamp,
+    target_mode: str = "all",
+    fixed_rr_target: float | None = None,
 ) -> LiquidityLevel | None:
-    """Nearest confirmed opposite liquidity level strictly beyond entry."""
+    """Nearest confirmed opposite liquidity level strictly beyond entry (or fixed-R target)."""
+    if fixed_rr_target is not None:
+        risk = (entry_price - stop_price) if direction == "CE" else (stop_price - entry_price)
+        if risk <= 0:
+            return None
+        price = (
+            entry_price + risk * fixed_rr_target
+            if direction == "CE"
+            else entry_price - risk * fixed_rr_target
+        )
+        return LiquidityLevel(
+            price=price,
+            kind="high" if direction == "CE" else "low",
+            source=f"FIXED_{fixed_rr_target:g}R",
+            formed_at=bar_time,
+            available_at=bar_time,
+        )
+
+    allowed = MAJOR_SOURCES if target_mode == "major" else None
     if direction == "CE":
         cands = [
             lv
             for lv in levels
-            if lv.kind == "high" and lv.available_at <= bar_time and lv.price > entry_price
+            if lv.kind == "high"
+            and lv.available_at <= bar_time
+            and lv.price > entry_price
+            and (allowed is None or lv.source in allowed)
         ]
         return min(cands, key=lambda lv: lv.price) if cands else None
     else:
         cands = [
             lv
             for lv in levels
-            if lv.kind == "low" and lv.available_at <= bar_time and lv.price < entry_price
+            if lv.kind == "low"
+            and lv.available_at <= bar_time
+            and lv.price < entry_price
+            and (allowed is None or lv.source in allowed)
         ]
         return max(cands, key=lambda lv: lv.price) if cands else None
 
@@ -362,6 +396,10 @@ def detect_signals_for_day(
     max_wait_bars: int = DEFAULT_MAX_WAIT_BARS,
     last_entry_time: time = time(14, 25),
     swing_lookback: int = SWING_LOOKBACK,
+    entry_mode: str = "fvg_retest",
+    sweep_scope: str = "all",
+    target_mode: str = "all",
+    fixed_rr_target: float | None = None,
 ) -> list[Signal]:
     """
     Causally detect Liquidity-Sweep + FVG-Retest signals on ONE trading day's
@@ -444,8 +482,94 @@ def detect_signals_for_day(
         bar_close = float(closes[i])
 
         # Levels confirmed BEFORE this bar opened (prevents same-bar self-sweep)
-        active_highs = [lv for lv in levels if lv.kind == "high" and lv.available_at < ts]
-        active_lows = [lv for lv in levels if lv.kind == "low" and lv.available_at < ts]
+        sweep_filter = MAJOR_SOURCES if sweep_scope == "major" else None
+        active_highs = [
+            lv
+            for lv in levels
+            if lv.kind == "high" and lv.available_at < ts and (sweep_filter is None or lv.source in sweep_filter)
+        ]
+        active_lows = [
+            lv
+            for lv in levels
+            if lv.kind == "low" and lv.available_at < ts and (sweep_filter is None or lv.source in sweep_filter)
+        ]
+
+        # Optional direct-sweep mode (enter on sweep bar close without waiting for FVG retest)
+        if entry_mode == "direct_sweep":
+            if ts.time() <= last_entry_time:
+                swept_lows = [lv for lv in active_lows if bar_low < lv.price < bar_close]
+                if swept_lows:
+                    chosen = min(swept_lows, key=lambda lv: lv.price)
+                    entry = bar_close
+                    stop = bar_low
+                    risk = entry - stop
+                    target_lv = _pick_opposite_target(
+                        levels, "CE", entry, stop, ts, target_mode=target_mode, fixed_rr_target=fixed_rr_target
+                    )
+                    if risk > 0 and target_lv is not None:
+                        reward = target_lv.price - entry
+                        rr = reward / risk
+                        if rr >= min_rr:
+                            signals.append(
+                                Signal(
+                                    market=market,
+                                    option_type="CE",
+                                    index_entry=entry,
+                                    index_stop=stop,
+                                    index_target=target_lv.price,
+                                    risk_points=risk,
+                                    reward_points=reward,
+                                    rr=rr,
+                                    sweep_source=chosen.source,
+                                    sweep_level=chosen.price,
+                                    target_source=target_lv.source,
+                                    sweep_time=ts,
+                                    fvg_c1_time=ts,
+                                    fvg_c2_time=ts,
+                                    fvg_c3_time=ts,
+                                    entry_time=ts,
+                                    gap_low=entry,
+                                    gap_high=entry,
+                                    entry_bar_idx=i,
+                                )
+                            )
+                swept_highs = [lv for lv in active_highs if bar_high > lv.price > bar_close]
+                if swept_highs:
+                    chosen = max(swept_highs, key=lambda lv: lv.price)
+                    entry = bar_close
+                    stop = bar_high
+                    risk = stop - entry
+                    target_lv = _pick_opposite_target(
+                        levels, "PE", entry, stop, ts, target_mode=target_mode, fixed_rr_target=fixed_rr_target
+                    )
+                    if risk > 0 and target_lv is not None:
+                        reward = entry - target_lv.price
+                        rr = reward / risk
+                        if rr >= min_rr:
+                            signals.append(
+                                Signal(
+                                    market=market,
+                                    option_type="PE",
+                                    index_entry=entry,
+                                    index_stop=stop,
+                                    index_target=target_lv.price,
+                                    risk_points=risk,
+                                    reward_points=reward,
+                                    rr=rr,
+                                    sweep_source=chosen.source,
+                                    sweep_level=chosen.price,
+                                    target_source=target_lv.source,
+                                    sweep_time=ts,
+                                    fvg_c1_time=ts,
+                                    fvg_c2_time=ts,
+                                    fvg_c3_time=ts,
+                                    entry_time=ts,
+                                    gap_low=entry,
+                                    gap_high=entry,
+                                    entry_bar_idx=i,
+                                )
+                            )
+            continue
 
         # ------------------------------------------------------------------
         # 1) Manage existing pending CE setup
@@ -477,7 +601,9 @@ def detect_signals_for_day(
                         entry = bar_close
                         stop = pending_ce.sweep_extreme
                         risk = entry - stop
-                        target_lv = _pick_opposite_target(levels, "CE", entry, ts)
+                        target_lv = _pick_opposite_target(
+                            levels, "CE", entry, stop, ts, target_mode=target_mode, fixed_rr_target=fixed_rr_target
+                        )
                         if risk > 0 and target_lv is not None:
                             reward = target_lv.price - entry
                             rr = reward / risk
@@ -537,7 +663,9 @@ def detect_signals_for_day(
                         entry = bar_close
                         stop = pending_pe.sweep_extreme
                         risk = stop - entry
-                        target_lv = _pick_opposite_target(levels, "PE", entry, ts)
+                        target_lv = _pick_opposite_target(
+                            levels, "PE", entry, stop, ts, target_mode=target_mode, fixed_rr_target=fixed_rr_target
+                        )
                         if risk > 0 and target_lv is not None:
                             reward = entry - target_lv.price
                             rr = reward / risk
@@ -664,6 +792,17 @@ class SweepFVGAnalyzerBot:
         self.min_rr = float(os.getenv("MIN_RR", str(DEFAULT_MIN_RR)))
         self.max_trades_per_day = int(os.getenv("MAX_TRADES_PER_DAY", str(DEFAULT_MAX_TRADES_PER_DAY)))
         self.max_wait_bars = int(os.getenv("MAX_WAIT_BARS", str(DEFAULT_MAX_WAIT_BARS)))
+        self.entry_mode = os.getenv("ENTRY_MODE", "fvg_retest").strip().lower()
+        self.sweep_scope = os.getenv("SWEEP_SCOPE", "all").strip().lower()
+        self.target_mode = os.getenv("TARGET_MODE", "all").strip().lower()
+        raw_fixed_rr = os.getenv("FIXED_RR_TARGET", "").strip()
+        self.fixed_rr_target = float(raw_fixed_rr) if raw_fixed_rr else None
+        if self.entry_mode not in {"fvg_retest", "direct_sweep"}:
+            raise RuntimeError(f"Unsupported ENTRY_MODE={self.entry_mode}")
+        if self.sweep_scope not in {"all", "major"}:
+            raise RuntimeError(f"Unsupported SWEEP_SCOPE={self.sweep_scope}")
+        if self.target_mode not in {"all", "major"}:
+            raise RuntimeError(f"Unsupported TARGET_MODE={self.target_mode}")
         self.poll_seconds = int(os.getenv("POLL_SECONDS", str(DEFAULT_POLL_SECONDS)))
         self.exit_time = parse_hhmm(os.getenv("EXIT_TIME", DEFAULT_EXIT_TIME))
         self.last_entry_time = parse_hhmm(os.getenv("LAST_ENTRY_TIME", DEFAULT_LAST_ENTRY_TIME))
@@ -960,6 +1099,10 @@ class SweepFVGAnalyzerBot:
                 min_rr=self.min_rr,
                 max_wait_bars=self.max_wait_bars,
                 last_entry_time=self.last_entry_time,
+                entry_mode=self.entry_mode,
+                sweep_scope=self.sweep_scope,
+                target_mode=self.target_mode,
+                fixed_rr_target=self.fixed_rr_target,
             )
             if not signals:
                 continue

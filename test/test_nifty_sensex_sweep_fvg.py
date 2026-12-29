@@ -225,3 +225,60 @@ def test_indian_charges_positive_and_reasonable():
     chg = bt.indian_option_roundtrip_charges(buy_val=6500.0, sell_val=6500.0, exchange="NFO")
     # Brokerage 40 + GST ~7.2 + STT 6.5 + exch/sebi/stamp ~5 = ~59
     assert 50.0 < chg < 75.0
+
+
+def test_direct_major_sweep_fixed_2r_signal():
+    prev = _make_day("2026-12-27", [("09:15", 150, 220, 100, 160)])
+    today = _make_day(
+        "2026-12-28",
+        [
+            ("09:15", 120, 140, 105, 120),
+            ("09:20", 120, 138, 108, 118),
+            ("09:25", 118, 130, 105, 112),
+            ("09:30", 110, 108, 98, 106),  # sweeps PDL=100, closes back at 106 (risk=8 -> target=122)
+        ],
+    )
+    sigs = strat.detect_signals_for_day(
+        "NIFTY",
+        today,
+        prev,
+        min_rr=2.0,
+        entry_mode="direct_sweep",
+        sweep_scope="major",
+        fixed_rr_target=2.0,
+    )
+    assert len(sigs) == 1
+    s = sigs[0]
+    assert s.option_type == "CE"
+    assert s.sweep_source == "PDL"
+    assert s.target_source == "FIXED_2R"
+    assert s.index_entry == pytest.approx(106.0)
+    assert s.index_stop == pytest.approx(98.0)
+    assert s.index_target == pytest.approx(122.0)
+    assert s.rr == pytest.approx(2.0)
+
+
+def test_major_target_mode_skips_internal_swing():
+    prev = _make_day("2026-12-27", [("09:15", 150, 250, 100, 160)])
+    today = _make_day(
+        "2026-12-28",
+        [
+            ("09:15", 120, 140, 105, 120),
+            ("09:20", 120, 138, 108, 118),
+            ("09:25", 118, 130, 105, 112),
+            ("09:30", 110, 106, 98, 104),   # sweep PDL=100, stop=98
+            ("09:35", 104, 116, 103, 115),
+            ("09:40", 115, 118, 110, 117),  # FVG [106, 110]
+            ("09:45", 116, 116, 107, 108),  # retest entry=108, risk=10 -> ORH=140 (RR=3.2)
+        ],
+    )
+    sigs = strat.detect_signals_for_day(
+        "NIFTY",
+        today,
+        prev,
+        min_rr=2.0,
+        target_mode="major",
+    )
+    assert len(sigs) == 1
+    assert sigs[0].target_source == "ORH"
+
