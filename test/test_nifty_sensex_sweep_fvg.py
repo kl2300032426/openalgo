@@ -210,8 +210,21 @@ def test_refuses_live_mode(monkeypatch):
 def test_requires_positive_max_loss_per_day(monkeypatch):
     monkeypatch.setenv("OPENALGO_API_KEY", "dummy-test-key")
     monkeypatch.delenv("MAX_LOSS_PER_DAY", raising=False)
-    with pytest.raises(RuntimeError, match="MAX_LOSS_PER_DAY"):
-        strat.SweepFVGAnalyzerBot()
+    monkeypatch.setitem(sys.modules, "openalgo", MagicMock(api=lambda **_: MagicMock()))
+    # Unset defaults to Rs.2,000, 1 trade/day, 20% protective stop, Rs.400 buffer
+    bot = strat.SweepFVGAnalyzerBot()
+    assert bot.max_loss_per_day == pytest.approx(2000.0)
+    assert bot.max_trades_per_day == 1
+    assert bot.protect_stop_pct == pytest.approx(20.0)
+    assert bot.charges_slippage_buffer == pytest.approx(400.0)
+    assert bot.enable_spread_filter is True
+    assert bot.max_spread_pct == pytest.approx(1.0)
+    assert bot.skip_expiry_day is True
+
+    for bad in ("", "0", "-500"):
+        monkeypatch.setenv("MAX_LOSS_PER_DAY", bad)
+        with pytest.raises(RuntimeError, match="MAX_LOSS_PER_DAY"):
+            strat.SweepFVGAnalyzerBot()
 
 
 def test_format_expiry_and_strike():
@@ -281,4 +294,336 @@ def test_major_target_mode_skips_internal_swing():
     )
     assert len(sigs) == 1
     assert sigs[0].target_source == "ORH"
+
+
+def test_protected_lot_sizing_1600_formula():
+    # Defaults: budget=2000, buffer=400 -> risk_budget=1600, stop_pct=20%
+    # NIFTY lotsize=65, premium=100 -> risk/lot = 100 * 0.20 * 65 = 1300 -> 1 lot
+    lots, stop_risk, budget = strat.compute_protected_lots(2000.0, 100.0, 65)
+    assert budget == pytest.approx(1600.0)
+    assert lots == 1
+    assert stop_risk == pytest.approx(1300.0)
+
+    # NIFTY lotsize=65, premium=130 -> risk/lot = 1690 > 1600 -> 0 lots ("No trade")
+    lots0, stop_risk0, budget0 = strat.compute_protected_lots(2000.0, 130.0, 65)
+    assert budget0 == pytest.approx(1600.0)
+    assert lots0 == 0
+    assert stop_risk0 == pytest.approx(0.0)
+
+    # SENSEX lotsize=20, premium=400 -> risk/lot = 1600 -> exactly 1 lot
+    lots_s, _, _ = strat.compute_protected_lots(2000.0, 400.0, 20)
+    assert lots_s == 1
+
+    # Remaining budget <= buffer -> 0 lots
+    assert strat.compute_protected_lots(400.0, 50.0, 65) == (0, 0.0, 0.0)
+    assert strat.compute_protected_lots(250.0, 50.0, 65) == (0, 0.0, 0.0)
+
+    # Lower stop risk -> multiple lots
+    lots2, stop_risk2, _ = strat.compute_protected_lots(2000.0, 50.0, 65)
+    assert lots2 == 2  # risk/lot = 650 -> floor(1600/650) = 2
+    assert stop_risk2 == pytest.approx(1300.0)
+
+
+def test_spread_filter_cases():
+    # Valid spread <= 1%
+    ok, pct, _ = strat.check_spread_filter(100.0, 99.5, 100.5, max_spread_pct=1.0, enabled=True)
+    assert ok is True
+    assert pct == pytest.approx(1.0)
+
+    # Too wide > 1%
+    ok, pct, reason = strat.check_spread_filter(100.0, 99.0, 101.0, max_spread_pct=1.0, enabled=True)
+    assert ok is False
+    assert pct == pytest.approx(2.0)
+    assert "spread" in reason
+
+    # Missing / zero / inverted bid-ask
+    assert strat.check_spread_filter(100.0, None, 100.0, max_spread_pct=1.0, enabled=True)[0] is False
+    assert strat.check_spread_filter(100.0, 99.0, None, max_spread_pct=1.0, enabled=True)[0] is False
+    assert strat.check_spread_filter(100.0, 0.0, 100.0, max_spread_pct=1.0, enabled=True)[0] is False
+    assert strat.check_spread_filter(100.0, 101.0, 100.0, max_spread_pct=1.0, enabled=True)[0] is False
+
+    # Disabled filter lets missing or wide quotes through
+    assert strat.check_spread_filter(100.0, None, None, max_spread_pct=1.0, enabled=False)[0] is True
+    assert strat.check_spread_filter(100.0, 90.0, 110.0, max_spread_pct=1.0, enabled=False)[0] is True
+
+
+def test_is_expiry_day():
+    tue = datetime(2026, 12, 29, 10, 0, tzinfo=strat.IST).date()
+    assert strat.is_expiry_day("29DEC26", tue) is True
+    assert strat.is_expiry_day("29-DEC-26", tue) is True
+    assert strat.is_expiry_day("31DEC26", tue) is False
+    assert strat.is_expiry_day("INVALID", tue) is False
+
+
+def _make_analyzer_bot(monkeypatch, fake_client, **env):
+    monkeypatch.setenv("OPENALGO_API_KEY", "dummy-test-key")
+    for k, v in env.items():
+        monkeypatch.setenv(k, str(v))
+    fake_client.analyzerstatus.return_value = {
+        "status": "success",
+        "data": {"analyze_mode": True, "mode": "analyze", "total_logs": 0},
+    }
+    monkeypatch.setitem(sys.modules, "openalgo", MagicMock(api=lambda **_: fake_client))
+    return strat.SweepFVGAnalyzerBot()
+
+
+def test_funds_check_fail_closed(monkeypatch):
+    fake_client = MagicMock()
+    bot = _make_analyzer_bot(monkeypatch, fake_client)
+
+    # Sufficient cash (string per OpenAlgo funds API spec)
+    fake_client.funds.return_value = {"status": "success", "data": {"availablecash": "10000.50"}}
+    ok, avail, _ = bot._check_available_funds(6900.0)
+    assert ok is True
+    assert avail == pytest.approx(10000.50)
+
+    # Insufficient cash
+    fake_client.funds.return_value = {"status": "success", "data": {"availablecash": "5000.00"}}
+    ok, avail, reason = bot._check_available_funds(6900.0)
+    assert ok is False
+    assert "insufficient" in reason
+
+    # Error response -> fail closed
+    fake_client.funds.return_value = {"status": "error", "message": "Invalid Token"}
+    assert bot._check_available_funds(100.0)[0] is False
+
+    # Missing field -> fail closed
+    fake_client.funds.return_value = {"status": "success", "data": {}}
+    assert bot._check_available_funds(100.0)[0] is False
+
+    # Exception -> fail closed
+    fake_client.funds.side_effect = RuntimeError("network down")
+    assert bot._check_available_funds(100.0)[0] is False
+
+
+def test_protective_stop_triggers_and_counts_charges_and_slippage(monkeypatch):
+    fake_client = MagicMock()
+    bot = _make_analyzer_bot(monkeypatch, fake_client, SLIPPAGE_PCT="0.5")
+
+    bot.open_trade = strat.OpenTrade(
+        market="NIFTY",
+        option_symbol="NIFTY05JAN2725300CE",
+        option_exchange="NFO",
+        option_type="CE",
+        strike="25300",
+        lotsize=65,
+        lots=1,
+        quantity=65,
+        entry_premium=100.0,
+        index_entry=25300.0,
+        index_stop=25250.0,
+        index_target=25400.0,
+        rr=2.0,
+        entry_time=datetime(2026, 12, 30, 10, 0, tzinfo=strat.IST),
+        option_stop_price=strat.compute_protective_stop_price(100.0, 20.0),
+    )
+    assert bot.open_trade.option_stop_price == pytest.approx(80.0)
+
+    # Index has NOT hit stop/target, but option dropped to 79.0 (below 80.0 protective stop)
+    fake_client.quotes.side_effect = [
+        {"status": "success", "data": {"ltp": 25290.0}},  # index
+        {"status": "success", "data": {"ltp": 79.0}},     # option
+    ]
+    fake_client.openposition.return_value = {"status": "success", "quantity": 65}
+    fake_client.placeorder.return_value = {"status": "success", "orderid": "ORD1"}
+
+    bot._manage_open_trade(datetime(2026, 12, 30, 10, 15, tzinfo=strat.IST))
+
+    assert bot.open_trade is None
+    fake_client.placeorder.assert_called_once()
+    assert fake_client.placeorder.call_args.kwargs["action"] == "SELL"
+    # Gross loss = (100 - 79) * 65 = 1365; realized_loss_today MUST include charges + slippage too
+    assert bot.realized_loss_today > 1365.0
+
+
+def test_bot_skips_expiry_day_and_wide_spread_and_zero_lots(monkeypatch, capsys):
+    fake_client = MagicMock()
+    bot = _make_analyzer_bot(monkeypatch, fake_client, MARKETS="NIFTY")
+    fake_client.positionbook.return_value = {"status": "success", "data": []}
+    # Dec 29, 2026 is expiry day
+    fake_client.expiry.return_value = {"status": "success", "data": ["29-DEC-26", "05-JAN-27"]}
+
+    bot.run_once(datetime(2026, 12, 29, 10, 0, tzinfo=strat.IST))
+    out = capsys.readouterr().out
+    assert "No trade" in out
+    assert "expiry day" in out
+    fake_client.placeorder.assert_not_called()
+
+    # Now run on non-expiry day with a fresh CE signal, wide spread -> skipped
+    prev = _make_day(
+        "2026-12-29",
+        [
+            ("09:15", 150, 220, 100, 160),
+            ("09:20", 160, 200, 120, 180),
+            ("09:25", 180, 190, 130, 175),
+        ],
+    )
+    today = _make_day(
+        "2026-12-30",
+        [
+            ("09:15", 120, 135, 110, 125),
+            ("09:20", 125, 140, 108, 120),
+            ("09:25", 120, 128, 105, 112),
+            ("09:30", 110, 106, 98, 104),
+            ("09:35", 104, 116, 103, 115),
+            ("09:40", 115, 118, 110, 117),
+            ("09:45", 116, 116, 107, 108),
+        ],
+    )
+    combined = pd.concat([prev, today])
+    fake_client.expiry.return_value = {"status": "success", "data": ["05-JAN-27"]}
+    fake_client.history.return_value = combined
+    fake_client.optionsymbol.return_value = {
+        "status": "success",
+        "symbol": "NIFTY05JAN27110CE",
+        "exchange": "NFO",
+        "lotsize": 65,
+    }
+    # Wide spread: bid=98, ask=102 on ltp=100 (4% > 1%)
+    fake_client.quotes.return_value = {"status": "success", "data": {"ltp": 100.0, "bid": 98.0, "ask": 102.0}}
+    bot.run_once(datetime(2026, 12, 30, 9, 50, 5, tzinfo=strat.IST))
+    out2 = capsys.readouterr().out
+    assert "No trade" in out2
+    assert "bid-ask spread" in out2
+    fake_client.placeorder.assert_not_called()
+
+    # High premium -> lots == 0 -> "No trade" (tight spread passes)
+    bot.seen_signal_keys.clear()
+    fake_client.quotes.return_value = {"status": "success", "data": {"ltp": 150.0, "bid": 149.8, "ask": 150.2}}
+    bot.run_once(datetime(2026, 12, 30, 9, 50, 10, tzinfo=strat.IST))
+    out3 = capsys.readouterr().out
+    assert "No trade" in out3
+    assert "lots=0" in out3
+    fake_client.placeorder.assert_not_called()
+
+    # Valid premium (100, 1 lot) but insufficient funds -> "No trade"
+    bot.seen_signal_keys.clear()
+    fake_client.quotes.return_value = {"status": "success", "data": {"ltp": 100.0, "bid": 99.8, "ask": 100.2}}
+    fake_client.funds.return_value = {"status": "success", "data": {"availablecash": "3000.00"}}
+    bot.run_once(datetime(2026, 12, 30, 9, 50, 15, tzinfo=strat.IST))
+    out4 = capsys.readouterr().out
+    assert "No trade" in out4
+    assert "insufficient funds" in out4
+    fake_client.placeorder.assert_not_called()
+
+
+def test_backtest_expiry_skip_and_gap_past_stop():
+    # Previous day: Mon 2026-12-28 (NIFTY expiry is Tuesday 2026-12-29)
+    prev = _make_day(
+        "2026-12-28",
+        [
+            ("09:15", 25200, 25400, 25000, 25200),
+            ("09:20", 25200, 25350, 25050, 25200),
+            ("09:25", 25200, 25300, 25100, 25200),
+        ],
+    )
+    # Tuesday 2026-12-29: direct_sweep CE signal followed by huge gap-down bar open at 09:35
+    tue_gap = _make_day(
+        "2026-12-29",
+        [
+            ("09:15", 25120, 25200, 25050, 25120),
+            ("09:20", 25120, 25180, 25060, 25100),
+            ("09:25", 25100, 25160, 25050, 25080),
+            ("09:30", 25050, 25040, 24990, 25020),  # sweeps PDL=25000, closes 25020 (stop=24990)
+            ("09:35", 24800, 24820, 24750, 24780),  # huge bar-OPEN gap past stop!
+        ],
+    )
+    df = pd.concat([prev, tue_gap])
+
+    # With skip_expiry_day=True, Tuesday NIFTY must be skipped
+    trades_skip, stats_skip = bt.simulate_backtest_with_stats(
+        market_dfs={"NIFTY": df},
+        lot_sizes={"NIFTY": 65},
+        max_loss_per_day=2000.0,
+        max_trades_per_day=1,
+        entry_mode="direct_sweep",
+        sweep_scope="major",
+        fixed_rr_target=2.0,
+        skip_expiry_day=True,
+        model_gaps=True,
+        force_one_lot=True,
+    )
+    assert trades_skip == []
+    assert stats_skip["skipped_expiry_day"] == 1
+
+    # With skip_expiry_day=False, bar-open gap MUST trigger GAP_INDEX_STOP with loss beyond 20% stop
+    trades_gap, stats_gap = bt.simulate_backtest_with_stats(
+        market_dfs={"NIFTY": df},
+        lot_sizes={"NIFTY": 65},
+        max_loss_per_day=2000.0,
+        max_trades_per_day=1,
+        entry_mode="direct_sweep",
+        sweep_scope="major",
+        fixed_rr_target=2.0,
+        skip_expiry_day=False,
+        model_gaps=True,
+        force_one_lot=True,
+    )
+    assert len(trades_gap) == 1
+    assert trades_gap[0].exit_reason == "GAP_INDEX_STOP"
+    assert trades_gap[0].gap_past_stop_inr > 0
+    assert stats_gap["gap_exits"] == 1
+
+    metrics = bt.compute_metrics(trades_gap)
+    assert metrics["worst_day"] == pytest.approx(trades_gap[0].net_pnl_inr)
+    assert metrics["worst_day_date"] == "2026-12-29"
+
+
+def test_backtest_intraday_stop_gap_pct_and_one_trade_per_day():
+    prev = _make_day(
+        "2026-12-28",
+        [
+            ("09:15", 25200, 25400, 25000, 25200),
+            ("09:20", 25200, 25350, 25050, 25200),
+            ("09:25", 25200, 25300, 25100, 25200),
+        ],
+    )
+    # Wednesday 2026-12-30 (non-expiry day): CE signal on 09:30, intra-bar drop breaches 20% option stop
+    # without opening past stop; then a second sweep on 09:40 (must be skipped by max_trades_per_day=1).
+    wed = _make_day(
+        "2026-12-30",
+        [
+            ("09:15", 25120, 25200, 25050, 25120),
+            ("09:20", 25120, 25180, 25060, 25100),
+            ("09:25", 25100, 25160, 25050, 25080),
+            ("09:30", 25050, 25040, 24990, 25020),  # sweeps PDL=25000, closes 25020 (stop=24990)
+            ("09:35", 25020, 25030, 24850, 25010),  # opens above stop, drops intra-bar past opt stop
+            ("09:40", 25010, 25030, 24980, 25025),  # second sweep — must NOT be taken (1 trade/day)
+        ],
+    )
+    df = pd.concat([prev, wed])
+    t0, _ = bt.simulate_backtest_with_stats(
+        market_dfs={"NIFTY": df},
+        lot_sizes={"NIFTY": 65},
+        max_loss_per_day=2000.0,
+        max_trades_per_day=1,
+        entry_mode="direct_sweep",
+        sweep_scope="major",
+        fixed_rr_target=2.0,
+        skip_expiry_day=True,
+        model_gaps=True,
+        stop_gap_pct=0.0,
+        force_one_lot=True,
+    )
+    t10, s10 = bt.simulate_backtest_with_stats(
+        market_dfs={"NIFTY": df},
+        lot_sizes={"NIFTY": 65},
+        max_loss_per_day=2000.0,
+        max_trades_per_day=1,
+        entry_mode="direct_sweep",
+        sweep_scope="major",
+        fixed_rr_target=2.0,
+        skip_expiry_day=True,
+        model_gaps=True,
+        stop_gap_pct=10.0,
+        force_one_lot=True,
+    )
+    assert len(t0) == 1
+    assert len(t10) == 1
+    assert t10[0].exit_reason == "PROTECT_STOP_GAP"
+    assert s10["gap_exits"] == 1
+    assert t10[0].net_pnl_inr < t0[0].net_pnl_inr
+    assert t10[0].gap_past_stop_inr > t0[0].gap_past_stop_inr
+
+
 

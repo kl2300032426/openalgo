@@ -29,35 +29,54 @@ Levels & Filtering:
 
 Risk Controls:
     - ANALYZER MODE ONLY — refuses to place orders if `analyze_mode` is not True
-    - MAX_LOSS_PER_DAY (INR) required from env var; refuses to trade if unset/<=0
-    - Lots sized assuming FULL PREMIUM LOSS:
-          lots = floor(remaining_daily_loss_budget / (premium * lotsize))
-    - Max 2 trades per day, max 1 open position at a time across both indices
+    - MAX_LOSS_PER_DAY (INR) defaults to 2000; refuses to trade if <= 0
+    - PROTECT_STOP_PCT defaults to 20 (option stop at entry * (1 - stop% / 100))
+    - CHARGES_SLIPPAGE_BUFFER defaults to 400 INR reserved for charges & slippage
+    - Lots sized on protective stop risk using the LIVE lot size from the API:
+          risk_budget = max(0, remaining_daily_loss_budget - CHARGES_SLIPPAGE_BUFFER)
+          lots = floor(risk_budget / (premium * (PROTECT_STOP_PCT / 100) * lotsize))
+          (with defaults: floor(1600 / (premium * 0.20 * lotsize)))
+    - If lots == 0, outputs "No trade" and does not buy
+    - Counts estimated charges AND slippage in daily realized loss
+    - Checks available cash via `client.funds()` before buying (fail-closed)
+    - Max 1 trade per day, max 1 open position at a time across both indices
     - No new entries after LAST_ENTRY_TIME (default 14:25 IST)
     - Mandatory exit at EXIT_TIME (default 14:45 IST)
 
+Filters (each a configurable setting):
+    - ENABLE_SPREAD_FILTER (default "true") / MAX_SPREAD_PCT (default "1.0"):
+      skip if bid-ask spread > MAX_SPREAD_PCT % of premium, or bid/ask missing
+    - SKIP_EXPIRY_DAY (default "true"):
+      skip that index on its own expiry day
+
 Environment Variables (OpenAlgo /python host):
-    OPENALGO_API_KEY   : injected by OpenAlgo
-    HOST_SERVER        : inherited from OpenAlgo .env (fallback OPENALGO_HOST)
-    WEBSOCKET_URL      : inherited from OpenAlgo .env
-    STRATEGY_NAME      : injected by OpenAlgo (default "NIFTY_SENSEX_SWEEP_FVG")
-    MAX_LOSS_PER_DAY   : REQUIRED positive INR number (e.g. "5000")
-    MARKETS            : comma list, default "NIFTY,SENSEX"
-    MIN_RR             : default "2.0"
-    MAX_TRADES_PER_DAY : default "2"
-    MAX_WAIT_BARS      : max 5m bars from sweep to retest, default "12"
-    ENTRY_MODE         : "fvg_retest" (default) or "direct_sweep"
-    SWEEP_SCOPE        : "all" (default) or "major" (PDH/PDL/ORH/ORL only)
-    TARGET_MODE        : "all" (default) or "major" (PDH/PDL/ORH/ORL only)
-    FIXED_RR_TARGET    : optional float (e.g. "2.0") to use fixed R target
-    POLL_SECONDS       : default "15"
-    PRODUCT            : default "MIS"
-    EXIT_TIME          : default "14:45" (HH:MM IST)
-    LAST_ENTRY_TIME    : default "14:25" (HH:MM IST)
-    DRY_RUN_ONLY       : "true" prints signals without calling placeorder()
+    OPENALGO_API_KEY        : injected by OpenAlgo
+    HOST_SERVER             : inherited from OpenAlgo .env (fallback OPENALGO_HOST)
+    WEBSOCKET_URL           : inherited from OpenAlgo .env
+    STRATEGY_NAME           : injected by OpenAlgo (default "NIFTY_SENSEX_SWEEP_FVG")
+    MAX_LOSS_PER_DAY        : positive INR number, default "2000"
+    PROTECT_STOP_PCT        : protective option stop %, default "20"
+    CHARGES_SLIPPAGE_BUFFER : INR reserved for charges+slippage, default "400"
+    SLIPPAGE_PCT            : per-side slippage % for daily loss tracking, default "0.5"
+    ENABLE_SPREAD_FILTER    : "true" (default) or "false"
+    MAX_SPREAD_PCT          : max bid-ask spread % of premium, default "1.0"
+    SKIP_EXPIRY_DAY         : "true" (default) or "false"
+    MARKETS                 : comma list, default "NIFTY,SENSEX"
+    MIN_RR                  : default "2.0"
+    MAX_TRADES_PER_DAY      : default "1"
+    MAX_WAIT_BARS           : max 5m bars from sweep to retest, default "12"
+    ENTRY_MODE              : "fvg_retest" (default) or "direct_sweep"
+    SWEEP_SCOPE             : "all" (default) or "major" (PDH/PDL/ORH/ORL only)
+    TARGET_MODE             : "all" (default) or "major" (PDH/PDL/ORH/ORL only)
+    FIXED_RR_TARGET         : optional float (e.g. "2.0") to use fixed R target
+    POLL_SECONDS            : default "15"
+    PRODUCT                 : default "MIS"
+    EXIT_TIME               : default "14:45" (HH:MM IST)
+    LAST_ENTRY_TIME         : default "14:25" (HH:MM IST)
+    DRY_RUN_ONLY            : "true" prints signals without calling placeorder()
 
 All OpenAlgo calls use verified SDK methods from docs/api and examples/python:
-    analyzerstatus, expiry, optionsymbol, quotes, symbol,
+    analyzerstatus, funds, expiry, optionsymbol, quotes, symbol,
     history, positionbook, openposition, placeorder.
 """
 
@@ -90,7 +109,14 @@ MARKET_SPECS: dict[str, dict[str, str]] = {
 }
 
 DEFAULT_MIN_RR = 2.0
-DEFAULT_MAX_TRADES_PER_DAY = 2
+DEFAULT_MAX_LOSS_PER_DAY = 2000.0
+DEFAULT_MAX_TRADES_PER_DAY = 1
+DEFAULT_PROTECT_STOP_PCT = 20.0
+DEFAULT_CHARGES_SLIPPAGE_BUFFER = 400.0
+DEFAULT_SLIPPAGE_PCT = 0.5
+DEFAULT_ENABLE_SPREAD_FILTER = True
+DEFAULT_MAX_SPREAD_PCT = 1.0
+DEFAULT_SKIP_EXPIRY_DAY = True
 DEFAULT_MAX_WAIT_BARS = 12
 DEFAULT_POLL_SECONDS = 15
 DEFAULT_EXIT_TIME = "14:45"
@@ -98,6 +124,15 @@ DEFAULT_LAST_ENTRY_TIME = "14:25"
 MARKET_OPEN_TIME = time(9, 15)
 CANDLE_MINUTES = 5
 SWING_LOOKBACK = 2
+
+# Discount-broker statutory fee schedule (India, equity index options)
+BROKERAGE_PER_ORDER = 20.0
+STT_SELL_RATE = 0.001        # 0.1% on sell-side premium
+EXCH_TXN_NFO = 0.0003503     # 0.03503% NSE FO options
+EXCH_TXN_BFO = 0.000325      # 0.0325% BSE FO options
+SEBI_FEE_RATE = 0.000001     # Rs.10 per crore
+STAMP_BUY_RATE = 0.00003     # 0.003% on buy side
+GST_RATE = 0.18              # 18% on brokerage + txn + SEBI
 
 
 # =============================================================================
@@ -170,6 +205,7 @@ class OpenTrade:
     index_target: float
     rr: float
     entry_time: datetime
+    option_stop_price: float = 0.0
     trigger_info: dict[str, Any] = field(default_factory=dict)
 
 
@@ -272,7 +308,7 @@ def compute_position_lots(
     lotsize: int,
 ) -> tuple[int, float]:
     """
-    Size lots assuming the FULL option premium can be lost.
+    Legacy sizing: assume the FULL option premium can be lost.
     Returns (lots, full_premium_risk_inr).
     """
     if remaining_daily_loss_budget <= 0 or premium <= 0 or lotsize <= 0:
@@ -280,6 +316,102 @@ def compute_position_lots(
     risk_per_lot = premium * lotsize
     lots = int(math.floor(remaining_daily_loss_budget / risk_per_lot))
     return lots, lots * risk_per_lot
+
+
+def compute_protective_stop_price(
+    entry_premium: float,
+    protect_stop_pct: float = DEFAULT_PROTECT_STOP_PCT,
+) -> float:
+    """Compute option protective stop price given entry premium and stop %."""
+    if entry_premium <= 0 or protect_stop_pct <= 0:
+        return 0.0
+    return max(0.05, entry_premium * (1.0 - protect_stop_pct / 100.0))
+
+
+def compute_protected_lots(
+    remaining_daily_loss_budget: float,
+    premium: float,
+    lotsize: int,
+    protect_stop_pct: float = DEFAULT_PROTECT_STOP_PCT,
+    charges_buffer: float = DEFAULT_CHARGES_SLIPPAGE_BUFFER,
+) -> tuple[int, float, float]:
+    """
+    Size lots using the protective stop percentage while reserving
+    `charges_buffer` INR for charges and slippage:
+
+        risk_budget  = max(0, remaining_daily_loss_budget - charges_buffer)
+        risk_per_lot = premium * (protect_stop_pct / 100) * lotsize
+        lots         = floor(risk_budget / risk_per_lot)
+
+    With defaults (budget=2000, buffer=400, protect_stop_pct=20):
+        lots = floor(1600 / (premium * 0.20 * lotsize))
+
+    Returns (lots, stop_risk_inr, risk_budget_inr).
+    """
+    risk_budget = max(0.0, remaining_daily_loss_budget - max(0.0, charges_buffer))
+    if risk_budget <= 0 or premium <= 0 or lotsize <= 0 or protect_stop_pct <= 0:
+        return 0, 0.0, risk_budget
+    risk_per_lot = premium * (protect_stop_pct / 100.0) * lotsize
+    if risk_per_lot <= 0:
+        return 0, 0.0, risk_budget
+    lots = int(math.floor(risk_budget / risk_per_lot))
+    return lots, lots * risk_per_lot, risk_budget
+
+
+def indian_option_roundtrip_charges(buy_val: float, sell_val: float, exchange: str) -> float:
+    """Estimate round-trip discount-broker + Indian statutory charges for index options."""
+    txn_rate = EXCH_TXN_NFO if exchange == "NFO" else EXCH_TXN_BFO
+    brokerage = 2.0 * BROKERAGE_PER_ORDER
+    stt = max(0.0, sell_val) * STT_SELL_RATE
+    exch = (max(0.0, buy_val) + max(0.0, sell_val)) * txn_rate
+    sebi = (max(0.0, buy_val) + max(0.0, sell_val)) * SEBI_FEE_RATE
+    stamp = max(0.0, buy_val) * STAMP_BUY_RATE
+    gst = (brokerage + exch + sebi) * GST_RATE
+    return brokerage + stt + exch + sebi + stamp + gst
+
+
+def check_spread_filter(
+    premium: float,
+    bid: float | None,
+    ask: float | None,
+    max_spread_pct: float = DEFAULT_MAX_SPREAD_PCT,
+    enabled: bool = DEFAULT_ENABLE_SPREAD_FILTER,
+) -> tuple[bool, float | None, str]:
+    """
+    Validate live option bid-ask spread.
+    Returns (allowed, spread_pct_or_none, reason).
+    """
+    spread_pct: float | None = None
+    if premium > 0 and bid is not None and ask is not None and bid > 0 and ask >= bid:
+        spread_pct = (ask - bid) / premium * 100.0
+
+    if not enabled:
+        return True, spread_pct, "spread filter disabled"
+    if premium <= 0:
+        return False, None, f"invalid premium {premium}"
+    if bid is None or ask is None or bid <= 0 or ask <= 0:
+        return False, None, "missing bid/ask quote"
+    if ask < bid:
+        return False, None, f"inverted bid/ask ({bid:.2f} > {ask:.2f})"
+    assert spread_pct is not None
+    if spread_pct > max_spread_pct:
+        return False, spread_pct, f"bid-ask spread {spread_pct:.2f}% > {max_spread_pct:.2f}%"
+    return True, spread_pct, f"spread {spread_pct:.2f}% <= {max_spread_pct:.2f}%"
+
+
+def is_expiry_day(expiry_str: str, today: date) -> bool:
+    """Return True if `expiry_str` matches `today`."""
+    dt = parse_expiry_dt(expiry_str)
+    if dt == datetime.max:
+        return False
+    return dt.date() == today
+
+
+def _parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 # =============================================================================
@@ -740,12 +872,32 @@ def format_signal_report(
     lots: int,
     bid: float | None = None,
     ask: float | None = None,
+    protect_stop_pct: float | None = None,
+    option_stop_price: float | None = None,
+    charges_buffer: float = DEFAULT_CHARGES_SLIPPAGE_BUFFER,
+    spread_pct: float | None = None,
+    spread_status: str = "",
+    funds_status: str = "",
 ) -> str:
     """Format a signal using every field requested by the trader."""
-    full_risk = lots * lotsize * premium
+    qty = lots * lotsize
+    full_risk = qty * premium
     spread_txt = ""
-    if bid and ask and bid > 0 and ask > 0:
-        spread_txt = f" (Bid {bid:.2f} / Ask {ask:.2f})"
+    if bid is not None and ask is not None and bid > 0 and ask > 0:
+        pct_part = f", spread {spread_pct:.2f}%" if spread_pct is not None else ""
+        spread_txt = f" (Bid {bid:.2f} / Ask {ask:.2f}{pct_part})"
+    elif spread_status:
+        spread_txt = f" ({spread_status})"
+    if protect_stop_pct is not None and option_stop_price is not None:
+        stop_risk = qty * premium * (protect_stop_pct / 100.0)
+        risk_line = (
+            f"Stop Risk      : Rs.{stop_risk:,.2f} (at -{protect_stop_pct:g}% opt stop "
+            f"Rs.{option_stop_price:.2f}) + Rs.{charges_buffer:,.2f} buffer | "
+            f"Full prem outlay: Rs.{full_risk:,.2f}\n"
+        )
+    else:
+        risk_line = f"Full-Prem Risk : Rs.{full_risk:,.2f} (sized assuming 100% premium loss)\n"
+    funds_line = f"Funds Check    : {funds_status}\n" if funds_status else ""
     return (
         "\n"
         "================================================================\n"
@@ -755,8 +907,9 @@ def format_signal_report(
         f"Option Symbol  : {option_symbol} ({option_exchange}, expiry {expiry_date})\n"
         f"Strike / Side  : {strike} {sig.option_type}\n"
         f"Live Premium   : Rs.{premium:.2f}{spread_txt}\n"
-        f"Lot Size / Qty : {lotsize} x {lots} lot(s) = {lots * lotsize} qty\n"
-        f"Full-Prem Risk : Rs.{full_risk:,.2f} (sized assuming 100% premium loss)\n"
+        f"Lot Size / Qty : {lotsize} x {lots} lot(s) = {qty} qty\n"
+        f"{risk_line}"
+        f"{funds_line}"
         f"Index Entry    : {sig.index_entry:.2f}\n"
         f"Index Stop     : {sig.index_stop:.2f} (sweep of {sig.sweep_source} @ {sig.sweep_level:.2f})\n"
         f"Index Target   : {sig.index_target:.2f} ({sig.target_source})\n"
@@ -806,16 +959,47 @@ class SweepFVGAnalyzerBot:
         self.poll_seconds = int(os.getenv("POLL_SECONDS", str(DEFAULT_POLL_SECONDS)))
         self.exit_time = parse_hhmm(os.getenv("EXIT_TIME", DEFAULT_EXIT_TIME))
         self.last_entry_time = parse_hhmm(os.getenv("LAST_ENTRY_TIME", DEFAULT_LAST_ENTRY_TIME))
-        self.dry_run_only = os.getenv("DRY_RUN_ONLY", "false").strip().lower() == "true"
+        self.dry_run_only = _parse_bool_env("DRY_RUN_ONLY", False)
 
-        raw_max_loss = os.getenv("MAX_LOSS_PER_DAY", "").strip()
-        if not raw_max_loss:
-            raise RuntimeError(
-                "MAX_LOSS_PER_DAY is blank. Set MAX_LOSS_PER_DAY (positive INR amount) before running."
-            )
-        self.max_loss_per_day = float(raw_max_loss)
+        # Risk & filter settings
+        env_max_loss = os.getenv("MAX_LOSS_PER_DAY")
+        if env_max_loss is None:
+            self.max_loss_per_day = DEFAULT_MAX_LOSS_PER_DAY
+        else:
+            raw_max_loss = env_max_loss.strip()
+            if not raw_max_loss:
+                raise RuntimeError(
+                    "MAX_LOSS_PER_DAY is blank. Set MAX_LOSS_PER_DAY (positive INR amount) or unset for default 2000."
+                )
+            self.max_loss_per_day = float(raw_max_loss)
         if self.max_loss_per_day <= 0:
             raise RuntimeError(f"MAX_LOSS_PER_DAY must be > 0, got {self.max_loss_per_day}")
+
+        if self.max_trades_per_day < 1:
+            raise RuntimeError(f"MAX_TRADES_PER_DAY must be >= 1, got {self.max_trades_per_day}")
+
+        self.protect_stop_pct = float(os.getenv("PROTECT_STOP_PCT", str(DEFAULT_PROTECT_STOP_PCT)))
+        if not (0.0 < self.protect_stop_pct <= 100.0):
+            raise RuntimeError(f"PROTECT_STOP_PCT must be in (0, 100], got {self.protect_stop_pct}")
+
+        self.charges_slippage_buffer = float(
+            os.getenv("CHARGES_SLIPPAGE_BUFFER", str(DEFAULT_CHARGES_SLIPPAGE_BUFFER))
+        )
+        if self.charges_slippage_buffer < 0:
+            raise RuntimeError(
+                f"CHARGES_SLIPPAGE_BUFFER must be >= 0, got {self.charges_slippage_buffer}"
+            )
+
+        self.slippage_pct = float(os.getenv("SLIPPAGE_PCT", str(DEFAULT_SLIPPAGE_PCT)))
+        if self.slippage_pct < 0:
+            raise RuntimeError(f"SLIPPAGE_PCT must be >= 0, got {self.slippage_pct}")
+
+        self.enable_spread_filter = _parse_bool_env("ENABLE_SPREAD_FILTER", DEFAULT_ENABLE_SPREAD_FILTER)
+        self.max_spread_pct = float(os.getenv("MAX_SPREAD_PCT", str(DEFAULT_MAX_SPREAD_PCT)))
+        if self.max_spread_pct <= 0:
+            raise RuntimeError(f"MAX_SPREAD_PCT must be > 0, got {self.max_spread_pct}")
+
+        self.skip_expiry_day = _parse_bool_env("SKIP_EXPIRY_DAY", DEFAULT_SKIP_EXPIRY_DAY)
 
         requested = [m.strip().upper() for m in os.getenv("MARKETS", "NIFTY,SENSEX").split(",") if m.strip()]
         invalid = [m for m in requested if m not in MARKET_SPECS]
@@ -834,8 +1018,12 @@ class SweepFVGAnalyzerBot:
 
         print(f"[INIT] {self.strategy_name} | Host={self.host} | Markets={self.markets}")
         print(
-            f"[INIT] MaxLoss/Day=Rs.{self.max_loss_per_day:,.2f} | MinRR={self.min_rr:.2f} | "
-            f"MaxTrades/Day={self.max_trades_per_day} | LastEntry={self.last_entry_time.strftime('%H:%M')} | "
+            f"[INIT] MaxLoss/Day=Rs.{self.max_loss_per_day:,.2f} | Buffer=Rs.{self.charges_slippage_buffer:,.2f} | "
+            f"ProtectStop={self.protect_stop_pct:g}% | Slippage/side={self.slippage_pct:g}% | "
+            f"MinRR={self.min_rr:.2f} | MaxTrades/Day={self.max_trades_per_day} | "
+            f"SpreadFilter={'ON' if self.enable_spread_filter else 'OFF'}(<={self.max_spread_pct:g}%) | "
+            f"SkipExpiryDay={'ON' if self.skip_expiry_day else 'OFF'} | "
+            f"LastEntry={self.last_entry_time.strftime('%H:%M')} | "
             f"Exit={self.exit_time.strftime('%H:%M')} IST | DryRunOnly={self.dry_run_only}"
         )
 
@@ -865,6 +1053,37 @@ class SweepFVGAnalyzerBot:
             )
             return False
         return True
+
+    def _check_available_funds(self, required_cash: float) -> tuple[bool, float | None, str]:
+        """
+        Fail-closed check via verified `client.funds()`.
+        OpenAlgo returns `data.availablecash` as a string.
+        """
+        try:
+            resp = self.client.funds()
+        except Exception as exc:
+            return False, None, f"funds() raised error: {exc}"
+        if not isinstance(resp, dict) or resp.get("status") != "success":
+            return False, None, f"funds() failed: {resp}"
+        data = resp.get("data") or {}
+        raw_cash = data.get("availablecash")
+        if raw_cash is None or str(raw_cash).strip() == "":
+            return False, None, f"funds() missing availablecash: {data}"
+        try:
+            available_cash = float(raw_cash)
+        except (TypeError, ValueError):
+            return False, None, f"funds() invalid availablecash={raw_cash!r}"
+        if available_cash < required_cash:
+            return (
+                False,
+                available_cash,
+                f"insufficient funds Rs.{available_cash:,.2f} < required Rs.{required_cash:,.2f}",
+            )
+        return (
+            True,
+            available_cash,
+            f"OK Rs.{available_cash:,.2f} >= required Rs.{required_cash:,.2f}",
+        )
 
     def _has_broker_open_position(self) -> bool:
         resp = self.client.positionbook()
@@ -991,9 +1210,23 @@ class SweepFVGAnalyzerBot:
         if idx_ltp <= 0:
             return
 
+        # Fetch live option quote to monitor the protective option stop
+        opt_ltp: float | None = None
+        q_opt = self.client.quotes(symbol=trade.option_symbol, exchange=trade.option_exchange)
+        if isinstance(q_opt, dict) and q_opt.get("status") == "success":
+            raw_opt_ltp = float((q_opt.get("data") or {}).get("ltp") or 0.0)
+            if raw_opt_ltp > 0:
+                opt_ltp = raw_opt_ltp
+
         exit_reason: str | None = None
         if now_ist.time() >= self.exit_time:
             exit_reason = f"TIME_EXIT_{self.exit_time.strftime('%H:%M')}"
+        elif (
+            opt_ltp is not None
+            and trade.option_stop_price > 0
+            and opt_ltp <= trade.option_stop_price
+        ):
+            exit_reason = f"PROTECT_STOP_{self.protect_stop_pct:g}PCT"
         elif trade.option_type == "CE":
             if idx_ltp <= trade.index_stop:
                 exit_reason = "INDEX_STOP"
@@ -1006,19 +1239,18 @@ class SweepFVGAnalyzerBot:
                 exit_reason = "INDEX_TARGET"
 
         if not exit_reason:
+            opt_txt = f"{opt_ltp:.2f}" if opt_ltp is not None else "n/a"
             print(
                 f"[{now_ist.strftime('%H:%M:%S')}] OPEN {trade.option_symbol} x{trade.quantity} | "
-                f"{trade.market}={idx_ltp:.2f} | Stop={trade.index_stop:.2f} | Target={trade.index_target:.2f}"
+                f"{trade.market}={idx_ltp:.2f} | Opt={opt_txt} (Stop={trade.option_stop_price:.2f}) | "
+                f"IdxStop={trade.index_stop:.2f} | Target={trade.index_target:.2f}"
             )
             return
 
         if not self._require_analyzer_mode():
             return
 
-        q_opt = self.client.quotes(symbol=trade.option_symbol, exchange=trade.option_exchange)
-        exit_prem = trade.entry_premium
-        if isinstance(q_opt, dict) and q_opt.get("status") == "success":
-            exit_prem = float((q_opt.get("data") or {}).get("ltp") or exit_prem)
+        exit_prem = opt_ltp if opt_ltp is not None else trade.entry_premium
 
         pos = self.client.openposition(
             strategy=self.strategy_name,
@@ -1044,13 +1276,21 @@ class SweepFVGAnalyzerBot:
         else:
             print(f"[EXIT-DRY] {exit_reason} | {trade.option_symbol} qty={trade.quantity}")
 
-        est_pnl = (exit_prem - trade.entry_premium) * trade.quantity
-        if est_pnl < 0:
-            self.realized_loss_today += abs(est_pnl)
+        gross_pnl = (exit_prem - trade.entry_premium) * trade.quantity
+        est_charges = indian_option_roundtrip_charges(
+            buy_val=trade.entry_premium * trade.quantity,
+            sell_val=exit_prem * trade.quantity,
+            exchange=trade.option_exchange,
+        )
+        est_slippage = (trade.entry_premium + exit_prem) * trade.quantity * (self.slippage_pct / 100.0)
+        net_pnl = gross_pnl - est_charges - est_slippage
+        if net_pnl < 0:
+            self.realized_loss_today += abs(net_pnl)
         print(
             f"[CLOSED] {trade.option_symbol} | Reason={exit_reason} | "
             f"EntryPrem={trade.entry_premium:.2f} ExitPrem~={exit_prem:.2f} | "
-            f"EstPnL=Rs.{est_pnl:,.2f} | RealizedLossToday=Rs.{self.realized_loss_today:,.2f}"
+            f"Gross=Rs.{gross_pnl:,.2f} Charges~={est_charges:,.2f} Slip~={est_slippage:,.2f} | "
+            f"NetPnL=Rs.{net_pnl:,.2f} | RealizedLossToday=Rs.{self.realized_loss_today:,.2f}"
         )
         self.open_trade = None
 
@@ -1074,8 +1314,11 @@ class SweepFVGAnalyzerBot:
             return
 
         remaining_budget = self.max_loss_per_day - self.realized_loss_today
-        if remaining_budget <= 0:
-            print(f"[{now.strftime('%H:%M:%S')}] Daily loss budget exhausted — No trade.")
+        if remaining_budget <= self.charges_slippage_buffer:
+            print(
+                f"[{now.strftime('%H:%M:%S')}] Daily loss budget exhausted "
+                f"(remaining Rs.{remaining_budget:,.2f} <= buffer Rs.{self.charges_slippage_buffer:,.2f}) — No trade."
+            )
             return
 
         if now.time() > self.last_entry_time:
@@ -1088,6 +1331,15 @@ class SweepFVGAnalyzerBot:
 
         found_signal = False
         for market in self.markets:
+            expiry_code = self._get_nearest_expiry(market)
+            if not expiry_code:
+                continue
+            if self.skip_expiry_day and is_expiry_day(expiry_code, now.date()):
+                print(
+                    f"[{now.strftime('%H:%M:%S')}] [SKIP] No trade — {market} expiry day ({expiry_code})."
+                )
+                continue
+
             today_df, prev_df = self._fetch_closed_5m(market, now)
             if today_df.empty or prev_df is None:
                 continue
@@ -1119,14 +1371,36 @@ class SweepFVGAnalyzerBot:
                 continue
             self.seen_signal_keys.add(sig_key)
 
-            expiry_code = self._get_nearest_expiry(market)
-            if not expiry_code:
-                continue
             opt = self._resolve_atm_option(market, sig.option_type, expiry_code)
             if not opt:
                 continue
 
-            lots, _full_risk = compute_position_lots(remaining_budget, opt["ltp"], opt["lotsize"])
+            spread_ok, spread_pct, spread_reason = check_spread_filter(
+                premium=opt["ltp"],
+                bid=opt["bid"],
+                ask=opt["ask"],
+                max_spread_pct=self.max_spread_pct,
+                enabled=self.enable_spread_filter,
+            )
+            if not spread_ok:
+                print(f"[SKIP] No trade — {opt['symbol']}: {spread_reason}")
+                continue
+
+            lots, _stop_risk, risk_budget = compute_protected_lots(
+                remaining_daily_loss_budget=remaining_budget,
+                premium=opt["ltp"],
+                lotsize=opt["lotsize"],
+                protect_stop_pct=self.protect_stop_pct,
+                charges_buffer=self.charges_slippage_buffer,
+            )
+            opt_stop_price = compute_protective_stop_price(opt["ltp"], self.protect_stop_pct)
+
+            funds_ok = False
+            funds_status = "not checked (lots == 0)"
+            if lots >= 1:
+                required_cash = opt["ltp"] * lots * opt["lotsize"] + self.charges_slippage_buffer
+                funds_ok, _avail, funds_status = self._check_available_funds(required_cash)
+
             report = format_signal_report(
                 sig=sig,
                 option_symbol=opt["symbol"],
@@ -1138,15 +1412,26 @@ class SweepFVGAnalyzerBot:
                 lots=lots,
                 bid=opt["bid"],
                 ask=opt["ask"],
+                protect_stop_pct=self.protect_stop_pct,
+                option_stop_price=opt_stop_price,
+                charges_buffer=self.charges_slippage_buffer,
+                spread_pct=spread_pct,
+                spread_status=spread_reason,
+                funds_status=funds_status,
             )
             print(report, flush=True)
             found_signal = True
 
             if lots < 1:
+                risk_per_lot = opt["ltp"] * (self.protect_stop_pct / 100.0) * opt["lotsize"]
                 print(
-                    f"[SKIP] No trade — remaining daily risk budget Rs.{remaining_budget:,.2f} "
-                    f"< 1 lot full premium Rs.{opt['ltp'] * opt['lotsize']:,.2f}."
+                    f"[SKIP] No trade — lots=0 (risk budget Rs.{risk_budget:,.2f} "
+                    f"< 1 lot {self.protect_stop_pct:g}% stop risk Rs.{risk_per_lot:,.2f})."
                 )
+                continue
+
+            if not funds_ok:
+                print(f"[SKIP] No trade — {funds_status}")
                 continue
 
             # Re-verify analyzer mode right before placing order
@@ -1186,6 +1471,7 @@ class SweepFVGAnalyzerBot:
                 index_target=sig.index_target,
                 rr=sig.rr,
                 entry_time=now,
+                option_stop_price=opt_stop_price,
             )
             self.trades_taken_today += 1
             return  # Enforce single open position
