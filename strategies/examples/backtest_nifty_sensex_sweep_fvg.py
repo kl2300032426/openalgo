@@ -187,6 +187,7 @@ def simulate_backtest_with_stats(
     model_gaps: bool = True,
     stop_gap_pct: float = 0.0,
     available_cash: float | None = None,
+    max_risk_per_trade: float | None = None,
 ) -> tuple[list[TradeResult], dict[str, int]]:
     """
     Chronologically simulate the strategy across all dates in `market_dfs`,
@@ -283,7 +284,11 @@ def simulate_backtest_with_stats(
                     stats["skipped_zero_lots"] += 1
                     continue
             else:
-                lots, _ = compute_position_lots(remaining_budget, entry_prem_fill, lotsize)
+                lots, _ = compute_position_lots(
+                    min(remaining_budget, max_risk_per_trade or max_loss_per_day / 2),
+                    entry_prem_fill,
+                    lotsize,
+                )
                 if lots < 1:
                     stats["skipped_zero_lots"] += 1
                     continue
@@ -306,36 +311,30 @@ def simulate_backtest_with_stats(
             exit_prem_raw: float | None = None
             exit_reason = f"TIME_EXIT_{exit_time.strftime('%H:%M')}"
 
-            for ts, row in post.iterrows():
-                bo, bh, bl, bc = (
-                    float(row["open"]),
-                    float(row["high"]),
-                    float(row["low"]),
-                    float(row["close"]),
-                )
-                t_bar = time_to_weekly_expiry_years(ts, m)
+            def prem_at(price: float, when: pd.Timestamp) -> float:
+                t = time_to_weekly_expiry_years(when, m)
+                return bs_option_price(price, strike, t, iv, sig.option_type)
 
+            up = sig.option_type == "CE"
+            for ts, row in post.iterrows():
+                bo, bh, bl = float(row["open"]), float(row["high"]), float(row["low"])
+                exit_bar_ts = ts
                 if ts.time() >= exit_time:
-                    exit_bar_ts = ts
-                    exit_idx_price = bc
+                    exit_idx_price = bo if model_gaps else float(row["close"])
                     exit_reason = f"TIME_EXIT_{exit_time.strftime('%H:%M')}"
                     break
 
+                open_idx_breach = (bo <= sig.index_stop) if up else (bo >= sig.index_stop)
                 # 1) Gap-through checks at bar OPEN (cannot fill better than the open)
                 if model_gaps:
-                    open_idx_breach = (
-                        bo <= sig.index_stop if sig.option_type == "CE" else bo >= sig.index_stop
-                    )
-                    bs_open = bs_option_price(bo, strike, t_bar, iv, sig.option_type)
+                    bs_open = prem_at(bo, ts)
                     if open_idx_breach:
-                        exit_bar_ts = ts
                         exit_idx_price = bo
                         exit_prem_raw = bs_open
                         exit_reason = "GAP_INDEX_STOP"
                         stats["gap_exits"] += 1
                         break
                     if opt_stop is not None and bs_open <= opt_stop:
-                        exit_bar_ts = ts
                         exit_idx_price = bo
                         exit_prem_raw = bs_open
                         exit_reason = "GAP_PROTECT_STOP"
@@ -343,19 +342,10 @@ def simulate_backtest_with_stats(
                         stats["protect_stop_exits"] += 1
                         break
 
-                # 2) Intra-bar checks (conservative: stop before target)
-                adv_idx = bl if sig.option_type == "CE" else bh
-                idx_stop_hit = (
-                    bl <= sig.index_stop if sig.option_type == "CE" else bh >= sig.index_stop
-                )
-                opt_stop_hit = False
-                if opt_stop is not None:
-                    bs_adv = bs_option_price(adv_idx, strike, t_bar, iv, sig.option_type)
-                    opt_stop_hit = bs_adv <= opt_stop
-
-                if opt_stop is not None and opt_stop_hit:
-                    exit_bar_ts = ts
-                    exit_idx_price = sig.index_stop if idx_stop_hit else adv_idx
+                # 2) Worst price reached before the index stop would have acted (conservative)
+                worst = min(bo, max(bl, sig.index_stop)) if up else max(bo, min(bh, sig.index_stop))
+                if opt_stop is not None and prem_at(worst, ts) <= opt_stop:
+                    exit_idx_price = worst
                     gap_mult = (1.0 - max(0.0, stop_gap_pct) / 100.0) if model_gaps else 1.0
                     exit_prem_raw = max(0.05, opt_stop * gap_mult)
                     exit_reason = "PROTECT_STOP_GAP" if (model_gaps and stop_gap_pct > 0) else "PROTECT_STOP"
@@ -364,18 +354,13 @@ def simulate_backtest_with_stats(
                         stats["gap_exits"] += 1
                     break
 
-                if idx_stop_hit:
-                    exit_bar_ts = ts
-                    exit_idx_price = sig.index_stop
-                    exit_reason = "STOP"
+                # 3) Stop is checked before target; a gap through a level fills at the open.
+                if (bl <= sig.index_stop) if up else (bh >= sig.index_stop):
+                    exit_idx_price = (min(bo, sig.index_stop) if up else max(bo, sig.index_stop)) if model_gaps else sig.index_stop
+                    exit_reason = "GAP_INDEX_STOP" if (model_gaps and open_idx_breach) else "STOP"
                     break
-
-                target_hit = (
-                    bh >= sig.index_target if sig.option_type == "CE" else bl <= sig.index_target
-                )
-                if target_hit:
-                    exit_bar_ts = ts
-                    exit_idx_price = sig.index_target
+                if (bh >= sig.index_target) if up else (bl <= sig.index_target):
+                    exit_idx_price = (max(bo, sig.index_target) if up else min(bo, sig.index_target)) if model_gaps else sig.index_target
                     exit_reason = "TARGET"
                     break
             else:

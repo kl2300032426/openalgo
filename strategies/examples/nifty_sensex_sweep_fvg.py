@@ -82,11 +82,13 @@ All OpenAlgo calls use verified SDK methods from docs/api and examples/python:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
 import time as time_mod
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -124,6 +126,9 @@ DEFAULT_LAST_ENTRY_TIME = "14:25"
 MARKET_OPEN_TIME = time(9, 15)
 CANDLE_MINUTES = 5
 SWING_LOOKBACK = 2
+TICK = 0.05
+DONE_DEAD = ("rejected", "cancelled", "canceled")
+RESTING = ("open", "trigger pending")
 
 # Discount-broker statutory fee schedule (India, equity index options)
 BROKERAGE_PER_ORDER = 20.0
@@ -195,18 +200,19 @@ class OpenTrade:
     option_symbol: str
     option_exchange: str
     option_type: str
-    strike: str
-    lotsize: int
-    lots: int
     quantity: int
     entry_premium: float
-    index_entry: float
     index_stop: float
     index_target: float
-    rr: float
-    entry_time: datetime
+    submitted_at: str
     option_stop_price: float = 0.0
-    trigger_info: dict[str, Any] = field(default_factory=dict)
+    status: str = "ENTERING"  # ENTERING until the fill is confirmed, then OPEN
+    entry_order_id: str | None = None
+    stop_order_id: str | None = None
+    stop_attempts: int = 0
+    exit_order_id: str | None = None
+    exit_reason: str | None = None
+    quote_failures: int = 0
 
 
 # =============================================================================
@@ -300,6 +306,10 @@ def filter_closed_candles(
         now_ts = now_ts.tz_convert(IST)
     cutoff = now_ts - timedelta(minutes=interval_minutes)
     return df[df.index <= cutoff]
+
+
+def round_tick(price: float) -> float:
+    return round(max(TICK, math.floor(price / TICK + 1e-9) * TICK), 2)
 
 
 def compute_position_lots(
@@ -603,6 +613,16 @@ def detect_signals_for_day(
     closes = day_df["close"].to_numpy()
     times = day_df.index
 
+    # A level is used up once price has traded beyond it.
+    def _broken(lv: LiquidityLevel, high: float, low: float) -> bool:
+        return high > lv.price if lv.kind == "high" else low < lv.price
+
+    for lv in list(levels):
+        if lv.formed_at.date() < first_bar_time.date():
+            later = prev_day_df[prev_day_df.index > lv.formed_at]
+            if not later.empty and _broken(lv, later["high"].max(), later["low"].min()):
+                levels.remove(lv)
+
     pending_ce: PendingSetup | None = None
     pending_pe: PendingSetup | None = None
     signals: list[Signal] = []
@@ -624,6 +644,10 @@ def detect_signals_for_day(
             lv
             for lv in levels
             if lv.kind == "low" and lv.available_at < ts and (sweep_filter is None or lv.source in sweep_filter)
+        ]
+        # This bar can still sweep them, but they cannot be a target or be swept again.
+        levels = [
+            lv for lv in levels if not (lv.formed_at < ts and _broken(lv, bar_high, bar_low))
         ]
 
         # Optional direct-sweep mode (enter on sweep bar close without waiting for FVG retest)
@@ -979,8 +1003,8 @@ class SweepFVGAnalyzerBot:
             raise RuntimeError(f"MAX_TRADES_PER_DAY must be >= 1, got {self.max_trades_per_day}")
 
         self.protect_stop_pct = float(os.getenv("PROTECT_STOP_PCT", str(DEFAULT_PROTECT_STOP_PCT)))
-        if not (0.0 < self.protect_stop_pct <= 100.0):
-            raise RuntimeError(f"PROTECT_STOP_PCT must be in (0, 100], got {self.protect_stop_pct}")
+        if not (0.0 < self.protect_stop_pct < 100.0):
+            raise RuntimeError(f"PROTECT_STOP_PCT must be in (0, 100), got {self.protect_stop_pct}")
 
         self.charges_slippage_buffer = float(
             os.getenv("CHARGES_SLIPPAGE_BUFFER", str(DEFAULT_CHARGES_SLIPPAGE_BUFFER))
@@ -1001,6 +1025,15 @@ class SweepFVGAnalyzerBot:
 
         self.skip_expiry_day = _parse_bool_env("SKIP_EXPIRY_DAY", DEFAULT_SKIP_EXPIRY_DAY)
 
+        # Safety-fix lifecycle & persistence settings
+        self.max_signal_age = int(os.getenv("MAX_SIGNAL_AGE_SECONDS", "90"))
+        self.entry_timeout = int(os.getenv("ENTRY_TIMEOUT_SECONDS", "30"))
+        if self.max_signal_age <= 0 or self.entry_timeout <= 0:
+            raise RuntimeError("MAX_SIGNAL_AGE_SECONDS and ENTRY_TIMEOUT_SECONDS must be > 0.")
+        self.state_file = Path(
+            os.getenv("STATE_FILE") or Path(__file__).with_name(f"{self.strategy_name}_state.json")
+        )
+
         requested = [m.strip().upper() for m in os.getenv("MARKETS", "NIFTY,SENSEX").split(",") if m.strip()]
         invalid = [m for m in requested if m not in MARKET_SPECS]
         if invalid:
@@ -1015,6 +1048,7 @@ class SweepFVGAnalyzerBot:
         self.realized_loss_today = 0.0
         self.seen_signal_keys: set[tuple[str, str, str]] = set()
         self.open_trade: OpenTrade | None = None
+        self._load_state()
 
         print(f"[INIT] {self.strategy_name} | Host={self.host} | Markets={self.markets}")
         print(
@@ -1027,12 +1061,37 @@ class SweepFVGAnalyzerBot:
             f"Exit={self.exit_time.strftime('%H:%M')} IST | DryRunOnly={self.dry_run_only}"
         )
 
+    def _load_state(self) -> None:
+        if not self.state_file.exists():
+            return
+        # A damaged file raises: starting blind could leave a position unmanaged.
+        data = json.loads(self.state_file.read_text())
+        self.current_date = date.fromisoformat(data["date"]) if data.get("date") else None
+        self.trades_taken_today = data.get("trades", 0)
+        self.realized_loss_today = data.get("loss", 0.0)
+        self.seen_signal_keys = {tuple(k) for k in data.get("seen", [])}
+        self.open_trade = OpenTrade(**data["open_trade"]) if data.get("open_trade") else None
+        print(f"[STATE] Restored from {self.state_file}")
+
+    def _save_state(self) -> None:
+        data = {
+            "date": self.current_date.isoformat() if self.current_date else None,
+            "trades": self.trades_taken_today,
+            "loss": self.realized_loss_today,
+            "seen": sorted(self.seen_signal_keys),
+            "open_trade": asdict(self.open_trade) if self.open_trade else None,
+        }
+        tmp = self.state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2))
+        tmp.replace(self.state_file)
+
     def _reset_day_if_needed(self, today: date) -> None:
         if self.current_date != today:
             self.current_date = today
             self.trades_taken_today = 0
             self.realized_loss_today = 0.0
             self.seen_signal_keys.clear()
+            self._save_state()
             print(f"[DAY] Reset daily counters for {today.isoformat()}")
 
     def _require_analyzer_mode(self) -> bool:
@@ -1196,103 +1255,222 @@ class SweepFVGAnalyzerBot:
         prev_df = df[df.index.date == prev_dates[-1]]
         return today_df, prev_df
 
-    def _manage_open_trade(self, now_ist: datetime) -> None:
-        trade = self.open_trade
-        if trade is None:
-            return
+    # ----- broker reads: None always means "unknown", never "nothing there" -----
 
-        spec = MARKET_SPECS[trade.market]
-        q_idx = self.client.quotes(symbol=spec["index_symbol"], exchange=spec["index_exchange"])
-        if not isinstance(q_idx, dict) or q_idx.get("status") != "success":
-            print(f"[WARN] Could not fetch index quote to manage {trade.option_symbol}: {q_idx}")
-            return
-        idx_ltp = float((q_idx.get("data") or {}).get("ltp") or 0.0)
-        if idx_ltp <= 0:
-            return
+    def _call(self, name: str, **kwargs: Any) -> dict[str, Any] | None:
+        try:
+            resp = getattr(self.client, name)(**kwargs)
+        except Exception as exc:
+            print(f"[ALERT] {name}() raised: {exc}")
+            return None
+        if not isinstance(resp, dict) or resp.get("status") != "success":
+            print(f"[ALERT] {name}() failed: {resp}")
+            return None
+        return resp
 
-        # Fetch live option quote to monitor the protective option stop
-        opt_ltp: float | None = None
-        q_opt = self.client.quotes(symbol=trade.option_symbol, exchange=trade.option_exchange)
-        if isinstance(q_opt, dict) and q_opt.get("status") == "success":
-            raw_opt_ltp = float((q_opt.get("data") or {}).get("ltp") or 0.0)
-            if raw_opt_ltp > 0:
-                opt_ltp = raw_opt_ltp
+    def _order(self, order_id: str) -> tuple[str, float]:
+        resp = self._call("orderstatus", order_id=order_id, strategy=self.strategy_name)
+        data = (resp or {}).get("data") or {}
+        return str(data.get("order_status", "")).lower(), float(data.get("average_price") or 0)
 
-        exit_reason: str | None = None
-        if now_ist.time() >= self.exit_time:
-            exit_reason = f"TIME_EXIT_{self.exit_time.strftime('%H:%M')}"
-        elif (
-            opt_ltp is not None
-            and trade.option_stop_price > 0
-            and opt_ltp <= trade.option_stop_price
-        ):
-            exit_reason = f"PROTECT_STOP_{self.protect_stop_pct:g}PCT"
-        elif trade.option_type == "CE":
-            if idx_ltp <= trade.index_stop:
-                exit_reason = "INDEX_STOP"
-            elif idx_ltp >= trade.index_target:
-                exit_reason = "INDEX_TARGET"
-        else:
-            if idx_ltp >= trade.index_stop:
-                exit_reason = "INDEX_STOP"
-            elif idx_ltp <= trade.index_target:
-                exit_reason = "INDEX_TARGET"
-
-        if not exit_reason:
-            opt_txt = f"{opt_ltp:.2f}" if opt_ltp is not None else "n/a"
-            print(
-                f"[{now_ist.strftime('%H:%M:%S')}] OPEN {trade.option_symbol} x{trade.quantity} | "
-                f"{trade.market}={idx_ltp:.2f} | Opt={opt_txt} (Stop={trade.option_stop_price:.2f}) | "
-                f"IdxStop={trade.index_stop:.2f} | Target={trade.index_target:.2f}"
-            )
-            return
-
-        if not self._require_analyzer_mode():
-            return
-
-        exit_prem = opt_ltp if opt_ltp is not None else trade.entry_premium
-
-        pos = self.client.openposition(
+    def _position_qty(self, trade: OpenTrade) -> int | None:
+        resp = self._call(
+            "openposition",
             strategy=self.strategy_name,
             symbol=trade.option_symbol,
             exchange=trade.option_exchange,
             product=self.product,
         )
-        open_qty = trade.quantity
-        if isinstance(pos, dict) and pos.get("status") == "success":
-            open_qty = abs(int(float(pos.get("quantity", 0))))
+        return None if resp is None else int(float(resp.get("quantity") or 0))
 
-        if open_qty > 0 and not self.dry_run_only:
-            resp = self.client.placeorder(
-                strategy=self.strategy_name,
-                symbol=trade.option_symbol,
-                action="SELL",
-                exchange=trade.option_exchange,
-                price_type="MARKET",
-                product=self.product,
-                quantity=open_qty,
-            )
-            print(f"[EXIT] {exit_reason} | {trade.option_symbol} qty={open_qty} | resp={resp}")
-        else:
-            print(f"[EXIT-DRY] {exit_reason} | {trade.option_symbol} qty={trade.quantity}")
+    def _ltp(self, symbol: str, exchange: str) -> float | None:
+        resp = self._call("quotes", symbol=symbol, exchange=exchange)
+        ltp = float(((resp or {}).get("data") or {}).get("ltp") or 0)
+        return ltp if ltp > 0 else None
 
-        gross_pnl = (exit_prem - trade.entry_premium) * trade.quantity
+    def _resting_sells(self, trade: OpenTrade) -> list[str] | None:
+        resp = self._call("orderbook")
+        if resp is None:
+            return None
+        return [
+            str(o.get("orderid"))
+            for o in (resp.get("data") or {}).get("orders", [])
+            if o.get("symbol") == trade.option_symbol
+            and str(o.get("action", "")).upper() == "SELL"
+            and o.get("product") == self.product
+            and str(o.get("order_status", "")).lower() in RESTING
+        ]
+
+    # ----- trade lifecycle -----
+
+    def _finish(self, exit_price: float, reason: str) -> None:
+        trade = self.open_trade
+        assert trade is not None
+        # Unknown exit price (0.0) counts as a total loss; always count charges + slippage in daily loss.
+        gross_pnl = (exit_price - trade.entry_premium) * trade.quantity
         est_charges = indian_option_roundtrip_charges(
             buy_val=trade.entry_premium * trade.quantity,
-            sell_val=exit_prem * trade.quantity,
+            sell_val=exit_price * trade.quantity,
             exchange=trade.option_exchange,
         )
-        est_slippage = (trade.entry_premium + exit_prem) * trade.quantity * (self.slippage_pct / 100.0)
+        est_slippage = (trade.entry_premium + exit_price) * trade.quantity * (self.slippage_pct / 100.0)
         net_pnl = gross_pnl - est_charges - est_slippage
-        if net_pnl < 0:
-            self.realized_loss_today += abs(net_pnl)
+        self.realized_loss_today += max(0.0, -net_pnl)
         print(
-            f"[CLOSED] {trade.option_symbol} | Reason={exit_reason} | "
-            f"EntryPrem={trade.entry_premium:.2f} ExitPrem~={exit_prem:.2f} | "
-            f"Gross=Rs.{gross_pnl:,.2f} Charges~={est_charges:,.2f} Slip~={est_slippage:,.2f} | "
-            f"NetPnL=Rs.{net_pnl:,.2f} | RealizedLossToday=Rs.{self.realized_loss_today:,.2f}"
+            f"[CLOSED] {trade.option_symbol} | {reason} | entry={trade.entry_premium:.2f} "
+            f"exit={exit_price:.2f} | Gross=Rs.{gross_pnl:,.2f} Charges~={est_charges:,.2f} "
+            f"Slip~={est_slippage:,.2f} | NetPnL=Rs.{net_pnl:,.2f} | "
+            f"RealizedLossToday=Rs.{self.realized_loss_today:,.2f}"
         )
         self.open_trade = None
+
+    def _confirm_entry(self, now: datetime) -> None:
+        trade = self.open_trade
+        assert trade is not None
+        status, avg = self._order(trade.entry_order_id) if trade.entry_order_id else ("", 0.0)
+        age = (now - datetime.fromisoformat(trade.submitted_at)).total_seconds()
+        if status in RESTING or not status:
+            if age < self.entry_timeout:
+                return
+            if trade.entry_order_id:
+                self._call("cancelorder", order_id=trade.entry_order_id, strategy=self.strategy_name)
+                status, avg = self._order(trade.entry_order_id)
+                if status != "complete" and status not in DONE_DEAD:
+                    return
+        qty = self._position_qty(trade)
+        if qty is None:
+            return
+        if qty <= 0:
+            if status in DONE_DEAD or age >= self.entry_timeout:
+                print(f"[ENTRY] Not filled: {trade.option_symbol}")
+                self.open_trade = None
+            return
+        trade.quantity = min(qty, trade.quantity)  # covers partial fills
+        trade.entry_premium = avg or trade.entry_premium
+        trade.option_stop_price = round_tick(trade.entry_premium * (1.0 - self.protect_stop_pct / 100.0))
+        trade.status = "OPEN"
+        print(
+            f"[FILLED] {trade.option_symbol} qty={trade.quantity} @ {trade.entry_premium:.2f} "
+            f"(stop target {trade.option_stop_price:.2f})"
+        )
+
+    def _protect(self, trade: OpenTrade) -> None:
+        """Keep one resting stop-loss order on the option, without ever placing two."""
+        if trade.stop_order_id:
+            return
+        resting = self._resting_sells(trade)
+        if resting is None:
+            return
+        if resting:
+            trade.stop_order_id = resting[0]
+            return
+        trigger = round_tick(trade.entry_premium * (1.0 - self.protect_stop_pct / 100.0))
+        trade.option_stop_price = trigger
+        trade.stop_attempts += 1
+        resp = self._call(
+            "placeorder",
+            strategy=self.strategy_name,
+            symbol=trade.option_symbol,
+            action="SELL",
+            exchange=trade.option_exchange,
+            price_type="SL",
+            product=self.product,
+            quantity=trade.quantity,
+            trigger_price=trigger,
+            price=round_tick(trigger * 0.95),
+        )
+        if resp and resp.get("orderid"):
+            trade.stop_order_id = str(resp["orderid"])
+            print(f"[STOP] Resting stop for {trade.option_symbol} at trigger {trigger:.2f}")
+        elif trade.stop_attempts >= 3:
+            trade.exit_reason = "COULD_NOT_PLACE_STOP"
+
+    def _exit_reason(self, trade: OpenTrade, now: datetime) -> str | None:
+        if now.date() > datetime.fromisoformat(trade.submitted_at).date():
+            return "CARRIED_OVER"
+        if now.time() >= self.exit_time:  # needs no market data
+            return f"TIME_EXIT_{self.exit_time.strftime('%H:%M')}"
+        spec = MARKET_SPECS[trade.market]
+        idx = self._ltp(spec["index_symbol"], spec["index_exchange"])
+        if idx is None:
+            trade.quote_failures += 1
+            return "NO_INDEX_DATA" if trade.quote_failures >= 3 else None
+        trade.quote_failures = 0
+        up = trade.option_type == "CE"
+        if (idx <= trade.index_stop) if up else (idx >= trade.index_stop):
+            return "INDEX_STOP"
+        if (idx >= trade.index_target) if up else (idx <= trade.index_target):
+            return "INDEX_TARGET"
+        return None
+
+    def _manage_open_trade(self, now_ist: datetime) -> None:
+        trade = self.open_trade
+        if trade is None:
+            return
+        if trade.status == "ENTERING":
+            self._confirm_entry(now_ist)
+            if self.open_trade is None or trade.status != "OPEN":
+                return
+
+        # Did the stop or an earlier exit already fill?
+        for attr, reason in (("stop_order_id", "PREMIUM_STOP"), ("exit_order_id", trade.exit_reason)):
+            order_id = getattr(trade, attr)
+            if not order_id:
+                continue
+            status, avg = self._order(order_id)
+            if status == "complete" and self._position_qty(trade) == 0:
+                self._finish(avg, reason or "EXIT")
+                return
+            if status in DONE_DEAD or status == "complete":
+                setattr(trade, attr, None)
+
+        qty = self._position_qty(trade)
+        if qty is None:
+            print(f"[ALERT] Cannot read position for {trade.option_symbol}; will retry. CHECK IT BY HAND.")
+            return
+        if qty <= 0:
+            resting = self._resting_sells(trade)
+            if resting is None:
+                return
+            for order_id in resting:
+                self._call("cancelorder", order_id=order_id, strategy=self.strategy_name)
+            self._finish(self._ltp(trade.option_symbol, trade.option_exchange) or 0.0, "CLOSED_OUTSIDE_BOT")
+            return
+        trade.quantity = qty
+
+        trade.exit_reason = trade.exit_reason or self._exit_reason(trade, now_ist)
+        if not trade.exit_reason:
+            self._protect(trade)
+            if not trade.exit_reason:
+                return
+
+        # Exit: cancel every resting sell first, so the position cannot be sold twice.
+        if not self._require_analyzer_mode():
+            return
+        resting = self._resting_sells(trade)
+        if resting is None:
+            return
+        for order_id in resting:
+            self._call("cancelorder", order_id=order_id, strategy=self.strategy_name)
+        if resting and self._resting_sells(trade) != []:
+            return
+        trade.stop_order_id = None
+        qty = self._position_qty(trade)
+        if not qty or qty < 0:
+            return  # settled on the next pass
+        resp = self._call(
+            "placeorder",
+            strategy=self.strategy_name,
+            symbol=trade.option_symbol,
+            action="SELL",
+            exchange=trade.option_exchange,
+            price_type="MARKET",
+            product=self.product,
+            quantity=qty,
+        )
+        # The trade stays open until the fill is confirmed on a later pass.
+        trade.exit_order_id = str(resp["orderid"]) if resp and resp.get("orderid") else None
+        print(f"[EXIT] {trade.exit_reason} | {trade.option_symbol} qty={qty} | resp={resp}")
 
     def run_once(self, now_ist: datetime | None = None) -> None:
         now = now_ist or datetime.now(IST)
@@ -1302,7 +1480,10 @@ class SweepFVGAnalyzerBot:
             return
 
         if self.open_trade is not None:
-            self._manage_open_trade(now)
+            try:
+                self._manage_open_trade(now)
+            finally:
+                self._save_state()
             return
 
         if now.time() >= self.exit_time:
@@ -1366,6 +1547,10 @@ class SweepFVGAnalyzerBot:
                 continue
 
             sig = fresh[-1]
+            age = (now - (sig.entry_time + timedelta(minutes=CANDLE_MINUTES))).total_seconds()
+            if age > self.max_signal_age:
+                print(f"[SKIP] Stale signal ({age:.0f}s old) — No trade.")
+                continue
             sig_key = (sig.market, sig.option_type, sig.entry_time.isoformat())
             if sig_key in self.seen_signal_keys:
                 continue
@@ -1393,14 +1578,13 @@ class SweepFVGAnalyzerBot:
                 protect_stop_pct=self.protect_stop_pct,
                 charges_buffer=self.charges_slippage_buffer,
             )
-            opt_stop_price = compute_protective_stop_price(opt["ltp"], self.protect_stop_pct)
+            opt_stop_price = round_tick(compute_protective_stop_price(opt["ltp"], self.protect_stop_pct))
 
             funds_ok = False
             funds_status = "not checked (lots == 0)"
             if lots >= 1:
                 required_cash = opt["ltp"] * lots * opt["lotsize"] + self.charges_slippage_buffer
                 funds_ok, _avail, funds_status = self._check_available_funds(required_cash)
-
             report = format_signal_report(
                 sig=sig,
                 option_symbol=opt["symbol"],
@@ -1439,41 +1623,40 @@ class SweepFVGAnalyzerBot:
                 return
 
             qty = lots * opt["lotsize"]
-            if not self.dry_run_only:
-                resp = self.client.placeorder(
-                    strategy=self.strategy_name,
-                    symbol=opt["symbol"],
-                    action="BUY",
-                    exchange=opt["exchange"],
-                    price_type="MARKET",
-                    product=self.product,
-                    quantity=qty,
-                )
-                print(f"[ORDER] BUY {opt['symbol']} qty={qty} | resp={resp}")
-                if not isinstance(resp, dict) or resp.get("status") != "success":
-                    print(f"[ERROR] Order rejected/failed — NOT tracking open position: {resp}")
-                    continue
-            else:
-                print(f"[DRY-RUN] Would BUY {opt['symbol']} qty={qty} (Analyzer Mode verified)")
+            if self.dry_run_only:
+                print(f"[DRY-RUN] Would BUY {opt['symbol']} qty={qty} (no order, no position tracked)")
+                self._save_state()
+                return
 
+            # Saved BEFORE the order, so a crash or timeout cannot lose it.
             self.open_trade = OpenTrade(
                 market=market,
                 option_symbol=opt["symbol"],
                 option_exchange=opt["exchange"],
                 option_type=sig.option_type,
-                strike=opt["strike"],
-                lotsize=opt["lotsize"],
-                lots=lots,
                 quantity=qty,
                 entry_premium=opt["ltp"],
-                index_entry=sig.index_entry,
                 index_stop=sig.index_stop,
                 index_target=sig.index_target,
-                rr=sig.rr,
-                entry_time=now,
+                submitted_at=now.isoformat(),
                 option_stop_price=opt_stop_price,
             )
             self.trades_taken_today += 1
+            self._save_state()
+            resp = self._call(
+                "placeorder",
+                strategy=self.strategy_name,
+                symbol=opt["symbol"],
+                action="BUY",
+                exchange=opt["exchange"],
+                price_type="MARKET",
+                product=self.product,
+                quantity=qty,
+            )
+            print(f"[ORDER] BUY {opt['symbol']} qty={qty} | resp={resp}")
+            if resp and resp.get("orderid"):
+                self.open_trade.entry_order_id = str(resp["orderid"])
+            self._save_state()
             return  # Enforce single open position
 
         if not found_signal:
